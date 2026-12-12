@@ -180,11 +180,13 @@ class ReferenceAssuranceTests(unittest.TestCase):
         self.record('../../etc/hosts')
         self.assertEqual(self.call('coverage')['verification_record']['assurance'], 'claimed')
 
-    def test_acknowledged_external_checks_raise_assurance(self):
+    def test_acknowledged_external_checks_are_declarations(self):
         self.record('CI run 1234')
         record = self.call('coverage', '--acknowledge-external')['verification_record']
-        self.assertEqual(record['assurance'], 'externally_checked')
-        self.assertTrue(record['checks']['references']['verified'])
+        self.assertEqual(record['assurance'], 'claimed')
+        self.assertEqual(record['checks']['external']['state'], 'acknowledged')
+        self.assertFalse(record['checks']['references']['verified'])
+        self.assertFalse(record['verified'])
 
 
 class WindowsPortabilityTests(unittest.TestCase):

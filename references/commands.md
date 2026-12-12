@@ -59,7 +59,7 @@ python scripts/write_current.py archive --root <project> --id <record-id>
 # 50) and objects that neither CURRENT nor a kept snapshot reaches.  Receipt
 # segments and unrecognized files are never collected.
 python scripts/write_current.py gc --root <project> --keep-history 50
-python scripts/write_current.py gc --apply --root <project> --keep-history 50 \
+python scripts/write_current.py gc --apply --root <project> --keep-history 50 --plan-id <preview-plan-id> \
   --writer <writer-id> --expected-revision <n>
 
 # Read-only capacity/receipt forecast. It never creates .relay or writes files.
@@ -77,7 +77,7 @@ python scripts/write_current.py markdown --root <project>
 python scripts/write_current.py markdown --root <project> --section <md-id>
 
 # Upgrade to the latest schema.  The dry run lists every remaining step,
-# previews the first one exactly and reports source_sha256.  --apply runs each
+# estimates the first step and reports source_sha256.  --apply runs each
 # step as its own commit (operation ids <unique-id>.<step>); later steps bind
 # to the document the previous step committed.
 python scripts/write_current.py migrate --root <project> --to-latest
@@ -112,7 +112,7 @@ python scripts/write_current.py migrate --root <project> --to-v3 --apply \
   --source-sha256 <hash-from-dry-run> \
   --writer <writer-id> --expected-revision <n> --operation-id <unique-id>
 
-# Recovery is allowed only after lease expiry
+# Recovery needs an expired lease, a damaged view, or a reviewed snapshot.
 python scripts/write_current.py recover --root <project> \
   --writer <writer-id> --expected-revision <n> --operation-id <unique-id> \
   --reason "reviewed interrupted write"
@@ -125,6 +125,22 @@ python scripts/write_current.py export --root <project> \
 python scripts/write_current.py verify --root <project> \
   --bundle /path/to/project-continuity-handoff.zip
 ```
+
+Use `export --dry-run` before transfer. It lists additional internal object
+references by evidence ID. Include each reviewed dependency with
+`--include-ref <evidence-id>` on export (handoff/v2); default exports remain
+handoff/v1 and list omitted IDs. Neither mode copies ordinary referenced files.
+
+Inspect every GC page with `--offset` and `--limit` under the same plan ID.
+Acquire the maintenance lease before the final preview. Obtain the required
+deletion confirmations for the exact targets. If any target changes, stop and
+preview again. A plan ID does not authorize deletion.
+
+To review a pending mapping use `migrate --confirm-mapping` without apply.
+After explicit human review of the mapping and reader cutover, repeat with
+`--apply --source-sha256 <reviewed-source> --reason <reason> --writer <id>
+--expected-revision <n> --operation-id <unique-id>`. Never clear the flag by
+writing extensions directly. Do not combine confirmation with schema changes.
 
 The lease coordinates Relay writes, not access to the working tree. Do not
 `resume` before a standalone `save --acquire`. The latter refuses a live
@@ -193,7 +209,7 @@ python scripts/write_current.py migrate --root <project> --to-v4 --apply \
 # grade (claimed < ref_resolved < ref_bound < externally_checked); verified=true
 # needs ref_resolved or better, otherwise reason=evidence_self_reported.
 # --acknowledge-external declares that external references were checked
-# outside the CLI and grades them externally_checked.
+# outside the CLI; this does not upgrade local evidence or execute a check.
 python scripts/write_current.py coverage --root <project> [--task <id>] [--limit 20] \
   [--acknowledge-external] [--verify-integrity]
 

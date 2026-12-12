@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Fix: preserve blocker scope during archival, pruning, filtering and recovery.
+  Protect protocol metadata, typed IDs and individual project outcomes.
+- Fix: prevent empty, partial, conflicting or caller-declared evidence from
+  being mistaken for verified work. Check receipt integrity at deep boundaries.
+- Fix: bind migration steps to committed content, check migration equivalence
+  and require explicit mapping confirmation. Enforce schema and read budgets.
+- Fix: validate the full transfer closure. Optional internal references require
+  explicit selection. GC apply now requires a matching preview plan ID.
+
 - Docs: default to one `save --acquire` per standalone checkpoint, group
   related changes into one patch, and reuse returned revisions rather than
   requiring a status read before each write.

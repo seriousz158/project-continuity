@@ -507,6 +507,12 @@ def _scope_blocks(scope, declared_task, task_id):
     return "project" in scope or ("task:" + task_id) in scope
 
 
+def open_blockers(state, task_id=None):
+    scopes = _blocker_scopes(state["extensions"].get("blocker_scope"))
+    return [b for b in state["blockers"] if b["status"] == "open" and
+            (task_id is None or _scope_blocks(scopes.get(b["id"]), b["task_id"], task_id))]
+
+
 def _effective_evidence(evidence, revoked, superseded):
     """Filter one record type by typed relations; never by a bare id."""
     return {key: value for key, value in evidence.items()
@@ -800,10 +806,13 @@ def acceptance_coverage(state, task, view=None, baseline=None, targets=None,
     offset = max(0, int(offset))
     rows = []
     for position, condition in enumerate(task["acceptance"]):
-        contributors, recorded, withdrawn = [], [], []
+        contributors, recorded, withdrawn, failed = [], [], [], []
         for item in view["records"]:
             if item["task_id"] != task["id"] or condition not in item["acceptance"]:
                 continue
+            if (item["recorded_result"] == "fail" and item["generation_match"]
+                    and item["current"] == CURRENT_EFFECTIVE):
+                failed.append(item["id"])
             if item["recorded_result"] == "pass":
                 recorded.append(item["id"])
             if item["contributes"] and condition in item["acceptance_match"]:
@@ -814,8 +823,6 @@ def acceptance_coverage(state, task, view=None, baseline=None, targets=None,
                                   "recorded_result": item["recorded_result"],
                                   "reason": item["reason"],
                                   "reasons": item["current_reasons"]})
-        baseline_verified = bool(contributors) and all(
-            view["by_id"][key]["baseline"] == BASELINE_RECORDED for key in contributors)
         baseline_verified = bool(contributors) and any(
             view["by_id"][key]["baseline"] == BASELINE_RECORDED for key in contributors)
         if not contributors:
@@ -832,7 +839,8 @@ def acceptance_coverage(state, task, view=None, baseline=None, targets=None,
                      "recorded_covered": bool(recorded),
                      "baseline_verified": baseline_verified,
                      "baseline_reason": baseline_reason,
-                     "verified": bool(contributors) and baseline_verified,
+                     "verified": bool(contributors) and baseline_verified and not failed,
+                     "conflicts": failed if contributors else [],
                      "contributors": contributors,
                      "recorded_contributors": recorded,
                      "withdrawn": withdrawn[offset:offset + limit],
@@ -1008,10 +1016,21 @@ def apply(state, patch, baseline, targets=None):
     if "project" in patch:
         require(isinstance(patch["project"], dict), "project change must be object")
         out["project"].update(patch["project"])
+        if "outcomes" in patch["project"]:
+            require(isinstance(patch["project"]["outcomes"], dict), "invalid outcomes")
+            out["project"]["outcomes"] = {**state["project"]["outcomes"], **patch["project"]["outcomes"]}
     if "extensions" in patch:
         require(isinstance(patch["extensions"], dict), "extensions change must be object")
-        for managed in ("compaction", "ac_map"):
-            require(managed not in patch["extensions"], managed + " metadata is managed internally")
+        for key, value in patch["extensions"].items():
+            if key == "blocker_scope":
+                require(value is not None, "invalid blocker scope")
+            elif (key == "migration" and key not in state["extensions"]
+                  and value == {"mapping_review_required": True} and value["mapping_review_required"] is True):
+                # Legacy callers may request review, never clear it.
+                continue
+            else:
+                require(key not in MANAGED_EXTENSIONS and not key.startswith("migration"),
+                        "extension metadata is managed internally")
         out["extensions"].update(patch["extensions"])
     if "corrections" in patch:
         require(isinstance(out.get("evidence"), list),
@@ -1060,7 +1079,20 @@ def apply(state, patch, baseline, targets=None):
                 new["generation"] = task["generation"]
             rows[key] = new
         out[name] = list(rows.values())
-    return validate(out, targets)
+    validate(out, targets)
+    if out["project"]["status"] == "complete":
+        require(not open_blockers(out), "project has open blockers")
+    old_scopes = _blocker_scopes(state["extensions"].get("blocker_scope"))
+    scopes = _blocker_scopes(out["extensions"].get("blocker_scope"))
+    old_open = {b["id"]: b for b in open_blockers(state)}
+    for b in open_blockers(out):
+        old = old_open.get(b["id"])
+        if old:
+            new_scope = scopes.get(b["id"], ["task:" + b["task_id"]])
+            prev = old_scopes.get(b["id"], ["task:" + old["task_id"]])
+            require("project" in new_scope or set(prev) <= set(new_scope),
+                    "open blocker scope cannot shrink")
+    return out
 
 
 def prune(state, spec, expected_revision=None):
@@ -1118,6 +1150,9 @@ def prune(state, spec, expected_revision=None):
         require(blockers[blocker_id].get("task_id") in removed_tasks,
                 "prune blocker belongs to a retained task")
 
+    for task_id in set(tasks) - removed_tasks:
+        require(not any(b["id"] in removed_blockers for b in open_blockers(state, task_id)),
+                "prune would remove an applicable blocker")
     require(removed_evidence <= set(evidence), "prune evidence id is missing")
     expected_evidence = {row["id"] for row in evidence.values()
                          if row.get("task_id") in removed_tasks}
@@ -1134,7 +1169,8 @@ def prune(state, spec, expected_revision=None):
     if isinstance(corrections, list):
         for correction in corrections:
             target_id = correction.get("target_id")
-            require(target_id not in removed_evidence | removed_decisions,
+            removed = {"evidence": removed_evidence, "decision": removed_decisions}
+            require(target_id not in removed.get(correction["target_type"], ()),
                     "prune would orphan a correction target")
     elif isinstance(corrections, dict):
         # An unresolved external index cannot be safely filtered without
@@ -1190,7 +1226,7 @@ def _correction_tasks(correction, by_id, evidence_task, decision_tasks, seen=())
     return tasks
 
 
-def plan_archive(state, revision, reason, targets=None):
+def plan_archive(state, revision, reason, targets=None, *, prefix=None):
     """Split a resolved state into (hot state, archive records); never deletes.
 
     Cold records are finished tasks with everything bound only to them, plus
@@ -1204,18 +1240,26 @@ def plan_archive(state, revision, reason, targets=None):
     current = state["project"]["current_task"]
     cold = {key for key, task in tasks.items()
             if task["status"] in ("done", "cancelled") and key != current}
+    eligible = [("task", key) for key in tasks if key in cold]
+    scopes = _blocker_scopes(state["extensions"].get("blocker_scope"))
+    eligible.extend(("blocker", b["id"]) for b in state["blockers"]
+                    if b["status"] == "resolved" and b["id"] not in scopes)
+    selected = set(eligible[:prefix])
+    cold = {key for kind, key in selected if kind == "task"}
+    if cold and len(cold) == len(tasks) and state["project"]["status"] == "complete":
+        cold.remove(next(reversed(tasks)))
     evidence_task = {item["id"]: item["task_id"] for item in state["evidence"]}
     decision_tasks = {item["id"]: set(item["task_ids"]) for item in state["decisions"]}
     by_id = {item["id"]: item for item in corrections}
     correction_tasks = {item["id"]: _correction_tasks(item, by_id, evidence_task, decision_tasks)
                         for item in corrections}
-    scopes = _blocker_scopes(state["extensions"].get("blocker_scope"))
     while True:
         drop = set()
         for key in set(tasks) - cold:
             drop |= set(tasks[key]["depends_on"]) & cold
         for blocker in state["blockers"]:
-            if blocker["status"] != "resolved" and blocker["task_id"] not in cold:
+            if blocker["status"] == "open" or blocker["id"] in scopes:
+                drop |= {blocker["task_id"]} & cold
                 drop |= {item[5:] for item in scopes.get(blocker["id"], [])
                          if item.startswith("task:")} & cold
         for bound in [*decision_tasks.values(), *correction_tasks.values()]:
@@ -1226,7 +1270,7 @@ def plan_archive(state, revision, reason, targets=None):
         cold -= drop
     moved = {"tasks": [task for task in state["tasks"] if task["id"] in cold],
              "blockers": [item for item in state["blockers"]
-                          if item["status"] == "resolved" or item["task_id"] in cold],
+                          if item["task_id"] in cold or ("blocker", item["id"]) in selected],
              "evidence": [item for item in state["evidence"] if item["task_id"] in cold],
              "decisions": [item for item in state["decisions"]
                            if item["task_ids"] and set(item["task_ids"]) <= cold],

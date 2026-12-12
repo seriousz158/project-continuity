@@ -465,8 +465,6 @@ def lowest_assurance(levels):
 def evidence_assurance(flags, evidence_id):
     """The caller grades references (it owns the project root); unknown is claimed."""
     flags = flags or {}
-    if flags.get("acknowledge_external"):
-        return "externally_checked"
     return (flags.get("evidence_assurance") or {}).get(evidence_id, "claimed")
 
 
@@ -581,8 +579,9 @@ def _references_check(rows, flags):
 
 
 def _mapping_check(state):
-    migration = state["extensions"].get("migration") or {}
-    pending = bool(isinstance(migration, dict) and migration.get("mapping_review_required"))
+    migration = state["extensions"].get("migration", {})
+    pending = (not isinstance(migration, dict)
+               or migration.get("mapping_review_required", False) is not False)
     return {"checked": True, "state": "review_required" if pending else "not_required",
             "reason": "mapping_review_required" if pending else None,
             "applicable": True, "verified": not pending}
@@ -608,7 +607,11 @@ def _external_check(flags):
                         "provider_calls", "network_fetches"]}
 
 def _verification_checks(state, view, rows, baseline, integrity, flags, block=None):
-    return {"coverage": _coverage_check(rows),
+    coverage = _coverage_check(rows)
+    coverage["conflicts"] = sum(bool(row["conflicts"]) for row in rows)
+    if coverage["conflicts"]:
+        coverage.update(state="conflicting_results", verified=False, reason="conflicting_results")
+    return {"coverage": coverage,
             "baseline": _baseline_check(rows, block),
             "references": _references_check(rows, flags),
             "mapping": _mapping_check(state),
@@ -618,20 +621,21 @@ def _verification_checks(state, view, rows, baseline, integrity, flags, block=No
 def _check_state(check):
     return check.get("state") if isinstance(check, dict) else check
 
-def _verification_record(checks, complete=True):
+def _verification_record(checks, complete=True, required=MANDATORY_CHECKS):
     """Verification strength, derived from explicit checks only."""
     # A check blocks verification only when it is applicable and did not pass.
     # "covered" and "not_required" are passing outcomes: their names describe the
     # result, not a failure.  The explicit verified flag on each check is the one
     # source of that judgement.
-    required = list(MANDATORY_CHECKS)
+    required = list(required)
     integrity = checks.get("integrity")
     if isinstance(integrity, dict) and integrity.get("checked") \
             and integrity.get("applicable", True):
         # A deep check that was explicitly requested is part of the required set
         # for this conclusion: degrading or exhausting it can never be absorbed
         # into a verified handoff.
-        required.append("integrity")
+        if "integrity" not in required:
+            required.append("integrity")
     required.sort(key=lambda name: CHECK_ORDER.index(name) if name in CHECK_ORDER else 99)
     failures = [(name, check) for name, check in checks.items()
                 if name in required and check.get("applicable", True)
@@ -641,7 +645,11 @@ def _verification_record(checks, complete=True):
                   if item[0] in CHECK_ORDER else 99)
     not_checked = sorted(name for name, check in checks.items()
                          if _check_state(check) == "not_checked")
-    if not complete:
+    if "coverage" in checks and not checks["coverage"]["applicable"]:
+        verified, reason = False, "no_acceptance_conditions"
+    elif checks.get("coverage", {}).get("conflicts"):
+        verified, reason = False, "conflicting_results"
+    elif not complete:
         verified, reason = False, "pagination_incomplete"
     elif failures:
         name, check = failures[0]
@@ -649,8 +657,8 @@ def _verification_record(checks, complete=True):
         verified = False
     else:
         verified, reason = True, None
-    scope = {"restricted_to": list(CHECK_ORDER),
-             "external_checks_executed": bool(checks["external"].get("checked")),
+    scope = {"restricted_to": list(checks),
+             "external_checks_executed": False,
              "integrity_check_executed": bool(checks["integrity"].get("checked")),
              "conclusion": ("verified for the requested scope"
                             + ("; not asserted: " + ", ".join(not_checked)
@@ -659,6 +667,8 @@ def _verification_record(checks, complete=True):
     references = checks.get("references") or {}
     return {"schema": "project-continuity/verification-record/v1", "verified": verified,
             "reason": reason, "complete": complete, "checks": checks,
+            "evaluation_complete": checks["integrity"]["state"] != "budget_exceeded",
+            "response_complete": complete,
             "required": required, "not_checked": not_checked,
             "assurance": references.get("assurance"),
             "scope": scope, "basis": "read_only_local"}
@@ -674,7 +684,7 @@ def _describe(row, position):
             "recorded_covered": row["recorded_covered"],
             "baseline_verified": row["baseline_verified"],
             "baseline_reason": row["baseline_reason"],
-            "verified": row["verified"], "contributors": row["contributors"],
+            "verified": row["verified"], "conflicts": row["conflicts"], "contributors": row["contributors"],
             "recorded_contributors": row["recorded_contributors"],
             "withdrawn": row["withdrawn"], "withdrawn_reasons": reasons,
             "withdrawn_page": row["withdrawn_page"]}
@@ -804,9 +814,10 @@ def coverage(state, project_id, task_id=None, limit=20, baseline=None, current_s
     if cursor_task is not None:
         _require(any(task["id"] == cursor_task for task in selected),
                  "acceptance cursor task is missing")
-    rows, span = [], 0
+    rows, all_rows, span = [], [], 0
     for task in selected:
         task_rows = p.acceptance_coverage(state, task, view=view, limit=limit)
+        all_rows.extend(task_rows)
         span += len(task_rows)
         start = cursor_offset if cursor_task is not None else 0
         for position, row in enumerate(task_rows[start:start + limit]):
@@ -832,12 +843,13 @@ def coverage(state, project_id, task_id=None, limit=20, baseline=None, current_s
                                               for key in row["contributors"]),
                 "evidence_total": len(covering), "truncated": len(covering) > limit,
                 "evidence_page": _page(limit, 0, len(covering))})
+            row["verified"] = row["verified"] and row["assurance"] != "claimed"
             rows.append(row)
     offset = cursor_offset if cursor_task is not None else 0
     identity = dict(base_identity, task_filter=task_id)
-    next_cursor = (mint_cursor(identity, cursor_task, offset + len(rows))
-                   if cursor_task is not None and offset + len(rows) < span else None)
-    checks = _verification_checks(state, view, rows, baseline, integrity, flags, block)
+    next_cursor = (mint_cursor(identity, task_id, offset + len(rows))
+                   if task_id is not None and offset + len(rows) < span else None)
+    checks = _verification_checks(state, view, all_rows, baseline, integrity, flags, block)
     complete = (offset == 0 and len(rows) == span
                 and not any(row["truncated"] or row["withdrawn_page"]["has_more"] for row in rows))
     record = _verification_record(checks, complete=complete)
@@ -908,6 +920,9 @@ def handoff(state, meta, project_id, current_sha256, task_id=None, limit=25, off
     returned_ids = []
     for task in selected:
         rows = p.acceptance_coverage(state, task, view=view, limit=limit)
+        for row in rows:
+            row["verified"] = row["verified"] and all(
+                evidence_assurance(flags, key) != "claimed" for key in row["contributors"])
         acceptance_span += len(rows)
         acceptance_rows.extend(rows)
         start = cursor_offset if cursor_task is not None else 0
@@ -936,8 +951,7 @@ def handoff(state, meta, project_id, current_sha256, task_id=None, limit=25, off
                           "uncovered": [row["ac_id"] for row in gaps]})
     blockers_all = [{"id": blocker["id"], "task_id": blocker["task_id"],
                      "description": blocker["description"]}
-                    for blocker in state["blockers"] if blocker["status"] == "open"
-                    and (task_id is None or blocker["task_id"] == task_id)]
+                    for blocker in p.open_blockers(state, task_id)]
     evidence_all = [item for item in view["records"]
                     if task_id is None or item["task_id"] == task_id]
     tasks_page = tasks_all[tasks_offset:tasks_offset + limit]
@@ -954,7 +968,8 @@ def handoff(state, meta, project_id, current_sha256, task_id=None, limit=25, off
              "evidence": _list_page(evidence_limit, evidence_offset, len(evidence_all),
                                     evidence_page, identity),
              "acceptance": acceptance_page}
-    complete = not any(page["has_more"] for page in pages.values())
+    complete = (not any(page["has_more"] or page["offset"] for page in pages.values())
+                and not any(row["withdrawn_page"]["has_more"] for row in acceptance_rows))
     for page in pages.values():
         page.pop("page_items", None)
     checks = _verification_checks(state, view, acceptance_rows, baseline, integrity, flags, block)
@@ -986,7 +1001,7 @@ def handoff(state, meta, project_id, current_sha256, task_id=None, limit=25, off
         "acceptance": acceptance_page,
         "unverified": {
             "mapping_review_required": bool(
-                (state["extensions"].get("migration") or {}).get("mapping_review_required")),
+                not checks["mapping"]["verified"]),
             "uncovered_acceptance": uncovered_page,
             "uncovered_page": pages["uncovered_acceptance"]},
         "coverage": {"acceptance_rows": total_rows, "covered": covered_rows,

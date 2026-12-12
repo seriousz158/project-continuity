@@ -103,7 +103,7 @@ class GcTests(unittest.TestCase):
         self.assertIn(f"objects/evidence/ab/{orphan_sha}.json", preview["objects"]["sample"])
         self.assertIn("objects/NOTES.txt", preview["objects"]["unrecognized"])
 
-        result = self.call("gc", "--apply", "--keep-history", "2", "--writer", "a",
+        result = self.call("gc", "--apply", "--plan-id", preview["plan_id"], "--keep-history", "2", "--writer", "a",
                            "--expected-revision", str(self.revision))
         self.assertFalse(result["dry_run"])
         self.assertEqual(result["deleted"]["history"], preview["history"]["reclaimable"])
@@ -137,7 +137,7 @@ class GcTests(unittest.TestCase):
         self.assertEqual(report["objects"]["reclaimable"], 0)
         self.assertIn("cannot be parsed", report["objects"]["blocked"])
         self.call("gc", "--apply", "--keep-history", "2", "--writer", "a",
-                  "--expected-revision", str(self.revision))
+                  "--expected-revision", str(self.revision), "--plan-id", report["plan_id"], expect=2)
         self.assertTrue((history / "20260101T000000Z-r3-manual.md").exists())
         self.assertEqual(self.call("handoff", "--verify-integrity")["checks"]["integrity"]["state"],
                          "verified")

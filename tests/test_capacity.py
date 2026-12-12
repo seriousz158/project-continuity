@@ -106,6 +106,9 @@ class CapacityTests(unittest.TestCase):
         self.assertFalse(status["checks"]["integrity"]["verified"])
         self.assertFalse(status["write_ready"])
         self.assertEqual(self.call("validate")[0], 2)
+        for command in ("coverage", "handoff"):
+            check = self.call(command, "--verify-integrity")[1]["checks"]["integrity"]
+            self.assertFalse(check["verified"])
         self.assertEqual(self.call("resume", "--writer", "b", "--expected-revision", "38",
                                    "--operation-id", "bad")[0], 2)
 
