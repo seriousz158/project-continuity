@@ -20,6 +20,8 @@ or a named refusal.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -285,16 +287,50 @@ def publish(root: Path, plans: list) -> dict:
     return {"created": created, "bytes_written": written, "warnings": unique}
 
 
-def _read_hashed(path: Path, expected: str, budget: Budget, code: str, what: str) -> bytes:
-    if not os.path.lexists(path):
-        raise RelayError(code, what + " is missing")
+# Context-local, never shared between unrelated commands or write transactions.
+_overlay = ContextVar("relay_preview", default=None)
+_read_cache = ContextVar("relay_read_cache", default=None)
+
+
+@contextmanager
+def planned(plans):
+    token = _overlay.set({item["path"]: item["content"] for item in plans})
     try:
-        data = fs.read_bytes(path, max_bytes=OBJECT_MAX_BYTES)
+        yield
+    finally:
+        _overlay.reset(token)
+
+
+@contextmanager
+def read_session():
+    token = _read_cache.set({})
+    try:
+        yield
+    finally:
+        _read_cache.reset(token)
+
+
+def _read_hashed(path: Path, expected: str, budget: Budget, code: str, what: str) -> bytes:
+    cache = _read_cache.get()
+    overlay = _overlay.get()
+    if cache is not None and (path, expected) in cache:
+        data = cache[path, expected]
+        budget.consume(len(data))
+        return data
+    try:
+        if os.path.lexists(path):
+            data = fs.read_bytes(path, max_bytes=OBJECT_MAX_BYTES)
+        elif overlay is not None and path in overlay:
+            data = overlay[path]
+        else:
+            raise RelayError(code, what + " is missing")
     except fs.Error as exc:
         raise RelayError(RELAY_OBJECT_PATH_INVALID, what + " is not a readable regular file") from exc
     budget.consume(len(data))
     if sha256_hex(data) != expected:
         raise RelayError(RELAY_OBJECT_HASH_MISMATCH, what + " does not match its digest")
+    if cache is not None:
+        cache[path, expected] = data
     return data
 
 

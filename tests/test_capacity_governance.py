@@ -143,7 +143,7 @@ class PatchPreviewTests(CapacityGovernanceCase):
         before_bytes = (self.root / ".relay" / "CURRENT.md").read_bytes()
         before_files = self.relay_files()
         patch = {"project": {"next_step": "preview only"}}
-        result = self.call("capacity", "--writer", "w",
+        result = self.call("capacity", "--cycle", "--writer", "w",
                            "--input", self.patch_file(patch))[1]
         preview = result["patch_preview"]
         self.assertTrue(preview["read_only"])
@@ -156,7 +156,7 @@ class PatchPreviewTests(CapacityGovernanceCase):
         frozen = datetime(2026, 9, 21, 12, 0, 0, tzinfo=timezone.utc)
         patch = {"project": {"next_step": "frozen clock"}, "tasks": [
             {"id": "t1", "title": "T", "acceptance": ["a"]}]}
-        preview = self.call("capacity", "--writer", "w", "--operation-id", "cycle",
+        preview = self.call("capacity", "--cycle", "--writer", "w", "--operation-id", "cycle",
                             "--input", self.patch_file(patch), frozen=frozen)[1]["patch_preview"]
         self.assertTrue(preview["would_fit"])
         resumed = self.call("resume", "--writer", "w", "--expected-revision", "0",
@@ -225,7 +225,7 @@ class PatchPreviewTests(CapacityGovernanceCase):
             grown["tasks"].pop()
         (self.root / ".relay" / "CURRENT.md").write_text(render(grown), encoding="utf-8", newline="\n")
         self.assertLessEqual(self.current_bytes(), p.MAX_BYTES)
-        preview = self.call("capacity", "--writer", "w",
+        preview = self.call("capacity", "--cycle", "--writer", "w",
                             "--input", self.patch_file(
                                 {"tasks": [{"id": "extra", "title": "E", "acceptance": ["a"]}]})
                             )[1]["patch_preview"]

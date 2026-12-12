@@ -206,7 +206,7 @@ python scripts/write_current.py migrate --root <project> --to-v4 --apply \
 # coverage reports the evidence x acceptance matrix from the shared judgement;
 # every row separates recorded coverage from current coverage and from a
 # verified baseline.  Rows and the verification record carry an assurance
-# grade (claimed < ref_resolved < ref_bound < externally_checked); verified=true
+# grade (claimed < ref_resolved < ref_bound); verified=true
 # needs ref_resolved or better, otherwise reason=evidence_self_reported.
 # --acknowledge-external declares that external references were checked
 # outside the CLI; this does not upgrade local evidence or execute a check.
@@ -225,13 +225,13 @@ python scripts/write_current.py handoff  --root <project> [--task <id>] [--limit
 python scripts/write_current.py capacity --root <project>
 
 # With all three transaction arguments, capacity uses the complete commit
-# planner for the realistic next write (a resume) and reports the objects the
+# planner for the next independent save (or resume with --cycle) and reports the objects the
 # next commit would publish:
 python scripts/write_current.py capacity --root <project> \
   --writer <writer-id> --expected-revision <n> --operation-id <unique-id>
 
 # Read-only preview of a real typed patch. With no live lease it models
-# resume->save for ordinary patches; a prune manifest models
+# a single save --acquire by default; --cycle selects resume->save; a prune manifest models
 # resume->update(prune)->save.  While --writer holds the lease it models that
 # writer's save (or update->save for prune).
 # Another writer's live lease is refused by name (RELAY_PREVIEW_LEASE_CONFLICT).
@@ -249,7 +249,7 @@ Every successful mutation additionally reports an additive `capacity` block:
 `used_bytes`, `limit_bytes`, `headroom_bytes`, `delta_bytes` (CURRENT.md only,
 may be negative), `near_limit`, `recommended_action`, `object_store_new_bytes`
 (kept separate from `delta_bytes`) and `next_save_cycle_estimate` (the next
-ordinary resume->save cycle, with its writer/operation/clock assumptions, or a
+independent save or explicitly selected lease cycle, with its writer/operation/clock assumptions, or a
 named `not_computed` reason). An idempotent replay reports the current
 occupancy with `committed=false` and `replayed=true`; it is never presented as
 a fresh commit.
@@ -309,10 +309,21 @@ current writer/lease, not the old receipt revision.
 leases, reviews Git drift exactly as resume does, and releases the lease in one
 commit. Default save still requires an owned live lease. `capacity --acquire`
 models this one commit, not a resume/save cycle. Capacity with writer and
-expected revision can derive the exact next resume ID without --operation-id.
+expected revision and --cycle can derive the exact next resume ID without --operation-id.
 Normal defaults and all prior field meanings are preserved; full status adds
 progress_summary, and mutation responses add operation_id/current replay lease.
 
+
+### Focused handoff
+
+Run `python scripts/write_current.py --version` to check the installed CLI.
+Use `handoff --task <id> --brief --include-decisions` for a summary, never a
+verification verdict. Inspect totals and truncated fields. Repeat without
+`--brief` for full values, paging with `--decisions-offset`, `--tasks-offset`,
+`--blockers-offset` and `--evidence-offset`. Decisions without task IDs are
+shown as unassigned, not automatically binding. For nested evidence details
+use `coverage --task <id> --evidence-offset <n>`. Never combine pages from
+different document identities.
 
 ## Explicit v6 decision archival (Unreleased)
 

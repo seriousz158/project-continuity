@@ -1,4 +1,4 @@
 interface:
   display_name: "Project Continuity"
   short_description: "Safe project handoffs with receipt capacity governance"
-  default_prompt: "Use $project-continuity to inspect, resume, update, save, compact, or verify this project's handoff safely."
+  default_prompt: "Use $project-continuity to inspect the current task, decisions and blockers read-only. Save only required checkpoints. Stop on drift or conflict."

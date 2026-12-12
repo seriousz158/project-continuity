@@ -571,7 +571,7 @@ class CapacityGrowthTests(_CliCase):
     def test_capacity_preview_matches_the_committed_bytes(self):
         self.seed_v4()
         revision = self.state()["revision"]
-        preview = self.call("capacity", "--writer", "w", "--expected-revision",
+        preview = self.call("capacity", "--cycle", "--writer", "w", "--expected-revision",
                             str(revision), "--operation-id", "r-preview")[1]
         self.assertFalse(preview["next_commit"]["estimate_only"])
         self.assertEqual(self.call("resume", "--writer", "w", "--expected-revision",

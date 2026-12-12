@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -24,15 +25,20 @@ jobs:
         run: python -m pip install pytest==9.0.3
       - name: Run pytest
         run: python -m pytest -q -p no:cacheprovider
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
       - name: Build and verify source package
         shell: bash
         run: |
           python scripts/package_skill.py "$RUNNER_TEMP/project-continuity-v0.6.0.zip"
           python - <<'PY'
-          import hashlib, os, pathlib
+          import hashlib, os, pathlib, zipfile
           archive = pathlib.Path(os.environ["RUNNER_TEMP"]) / "project-continuity-v0.6.0.zip"
           expected = archive.with_name(archive.name + ".sha256").read_text(encoding="ascii").split()[0]
           assert hashlib.sha256(archive.read_bytes()).hexdigest() == expected
+          with zipfile.ZipFile(archive) as package:
+              package.extractall(archive.parent / "unpacked")
           PY
+      - name: Run full unittest suite in unpacked package
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/unpacked/project-continuity"
+          PC_INSTALLED_SKILL="$PWD" python -m unittest discover -s tests -v

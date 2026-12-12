@@ -18,6 +18,8 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from document import (ARCHIVE_DIR, ARCHIVE_SUFFIX, SECRET, _archive_chain,
+                      _archive_name, _archive_payload, _receipt, baseline, scan, split)
 import git_state
 import objectstore as obs
 import progress as p
@@ -35,15 +37,6 @@ from relay_errors import (
     RELAY_VALIDATION_BUDGET_EXCEEDED,
 )
 
-SECRET = re.compile(
-    r"(?i)(?:api[ _-]?key|password|passwd|secret|token|cookie|authorization|bearer)[\"']?\s*[:=]\s*[\"']?\S+"
-    r"|(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
-    r"|(?<![A-Za-z0-9_-])(?:AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN [^-]*PRIVATE KEY-----"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-)
-
-ARCHIVE_DIR = "receipts"
-ARCHIVE_SUFFIX = ".jsonl"
 BUNDLE_MAX_BYTES = 64 * 1024 * 1024
 BUNDLE_MAX_ENTRIES = 16_384
 
@@ -54,48 +47,6 @@ def now():
 
 def iso(value):
     return value.isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def scan(document, enforce_limit=True):
-    p.require(not SECRET.search(document), "refusing possible sensitive content")
-    if enforce_limit:
-        p.require(len(document.encode("utf-8")) <= p.MAX_BYTES,
-                  "document exceeds 64 KiB; no content was truncated")
-
-
-def split(document, enforce_limit=True):
-    scan(document, enforce_limit=enforce_limit)
-    lines = document.splitlines(keepends=True)
-    p.require(lines and lines[0].strip() == "---", "missing front matter")
-    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
-    p.require(end is not None, "unterminated front matter")
-    meta = {}
-    for line in lines[1:end]:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        p.require(not line[0].isspace() and ":" in line, "only flat front matter supported")
-        key, value = line.rstrip("\r\n").split(":", 1)
-        p.require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key) and key not in meta, "invalid or duplicate metadata")
-        meta[key] = value.strip()
-    p.require(meta.get("schema") in ("project-continuity/v1", *p.SUPPORTED_SCHEMAS), "unsupported schema")
-    p.require(re.fullmatch(r"[0-9]+", meta.get("revision", "")), "invalid revision")
-    p.identifier(meta.get("project_id"), "project_id")
-    p.require(meta.get("status") in ("active", "paused", "blocked", "complete"), "invalid metadata status")
-    p.timestamp(meta.get("updated_at"))
-    if meta["schema"] == "project-continuity/v1":
-        # Hand-written v1 documents sometimes leave an absent lease empty.
-        for key in ("writer", "lease_until"):
-            if meta.get(key) == "":
-                meta[key] = "null"
-    writer, until = meta.get("writer"), meta.get("lease_until")
-    p.require(writer is not None and until is not None, "missing lease fields")
-    if writer != "null":
-        p.identifier(writer, "writer")
-        p.timestamp(until)
-    else:
-        p.require(until == "null", "lease without writer")
-    baseline(meta)
-    return lines[1:end], "".join(lines[end + 1:]), meta
 
 
 def metadata(lines, changes):
@@ -186,19 +137,6 @@ def read(root):
 
 def lease_active(meta):
     return meta["writer"] != "null" and datetime.fromisoformat(meta["lease_until"].replace("Z", "+00:00")) > now()
-
-
-def baseline(meta):
-    """The recorded Git baseline as written in the document front matter.
-
-    Kept for compatibility: it never claims to be a current-environment check.
-    """
-    if "git_baseline" in meta:
-        value = p.loads(meta["git_baseline"])
-        p.require(isinstance(value, dict), "invalid Git baseline")
-        scan(json.dumps(value, ensure_ascii=False))
-        return value
-    return {"kind": "legacy", "branch": meta.get("branch"), "head": meta.get("base_commit")}
 
 
 # ---------------------------------------------------------------------------
@@ -342,79 +280,6 @@ def git_fields(value):
             "git_baseline": json.dumps(value, ensure_ascii=True, separators=(",", ":"))}
 
 
-def _archive_name(value):
-    p.require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}\.jsonl", value),
-              "invalid receipt archive name")
-    return value
-
-
-def _receipt(value):
-    p.require(isinstance(value, dict), "invalid operation receipt")
-    p.require(set(value) == {"id", "hash", "revision"}, "invalid operation receipt")
-    p.identifier(value["id"])
-    p.require(isinstance(value["hash"], str) and re.fullmatch(r"[0-9a-f]{64}", value["hash"]),
-              "invalid operation receipt")
-    p.require(type(value["revision"]) is int and value["revision"] >= 0, "invalid operation receipt")
-    return value
-
-
-def _archive_payload(project_id, previous, records):
-    header = {"schema": p.RECEIPT_SCHEMA, "project_id": project_id,
-              "previous": previous, "count": len(records)}
-    lines = [json.dumps(header, ensure_ascii=False, sort_keys=True, separators=(",", ":"))]
-    lines.extend(json.dumps(_receipt(record), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                 for record in records)
-    return "\n".join(lines) + "\n"
-
-
-def _archive_chain(root, state, meta):
-    """Return all committed archived receipts, or fail closed on corruption."""
-    compaction = state["extensions"].get("compaction")
-    if compaction is None:
-        return []
-    p.require(meta["schema"] in p.RECEIPT_SCHEMAS,
-              "receipt archive requires project-continuity/v3 or later")
-    p.validate(state)
-    head = compaction["head"]
-    if head is None:
-        p.require(compaction["count"] == 0, "receipt archive count mismatch")
-        return []
-    directory = fs.child(root, ".relay", ARCHIVE_DIR, exists=True)
-    seen_files, seen_ids, records = set(), set(), []
-    while head is not None:
-        _archive_name(head)
-        p.require(head not in seen_files, "receipt archive cycle")
-        seen_files.add(head)
-        path = fs.child(directory, head, exists=True)
-        raw = fs.read(path)
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest() + ARCHIVE_SUFFIX
-        p.require(digest == head, "receipt archive hash mismatch")
-        lines = raw.splitlines()
-        p.require(lines, "empty receipt archive")
-        header = p.loads(lines[0])
-        p.require(isinstance(header, dict) and set(header) == {"schema", "project_id", "previous", "count"},
-                  "invalid receipt archive header")
-        p.require(header["schema"] == p.RECEIPT_SCHEMA and header["project_id"] == meta["project_id"],
-                  "receipt archive identity mismatch")
-        previous = header["previous"]
-        p.require(previous is None or isinstance(previous, str), "invalid receipt archive link")
-        if previous is not None:
-            _archive_name(previous)
-        p.require(type(header["count"]) is int and 0 < header["count"] <= p.RECEIPT_SEGMENT_MAX and
-                  header["count"] == len(lines) - 1,
-                  "receipt archive count mismatch")
-        for line in lines[1:]:
-            record = _receipt(p.loads(line))
-            p.require(record["id"] not in seen_ids, "duplicate archived operation")
-            seen_ids.add(record["id"])
-            records.append(record)
-        head = previous
-    p.require(compaction["count"] == len(records), "receipt archive total mismatch")
-    current_ids = {record["id"] for record in state["operations"]}
-    p.require(not current_ids.intersection(seen_ids), "operation receipt appears in current and archive")
-    return records
-
-
 def _archive_info(root, state, meta):
     compaction = state["extensions"].get("compaction") if state else None
     if compaction is None:
@@ -524,21 +389,25 @@ DECISION_ARCHIVE_REASON = "explicit: decision IDs selected by the writer"
 
 def _plan_document(full, root, meta, schema, lines, body, updates, *, targets=None,
                    markdown=None, source_revision=None, force=False, automatic=True,
-                   archive=()):
+                   archive=(), unchanged=None):
     """The one planner shared by the commit and every preview of it.
 
     Returns (resolved state, document state, object plans, scan texts,
     candidate, receipt segments, compacted, ungoverned bytes, final bytes,
-    records archived automatically, candidate bytes before archiving).  On a v6
-    document a candidate at or above
-    the compaction trigger first moves its cold records into the archive; the
-    receipts are then governed as before.
+    records archived automatically, candidate bytes before archiving).  On v6, compact receipts before considering
+    safe cold groups for an oversized document.
     """
     external = schema in relay_v4.EXTERNAL_SCHEMAS
     with_markdown = markdown if schema in p.MARKDOWN_SCHEMAS else None
 
     def plan(state, records, compact_first=False):
-        if external:
+        if external and unchanged is not None and not records:
+            # expand() already validated these bindings under the writer lock.
+            stub = copy.deepcopy(unchanged)
+            stub["operations"] = state["operations"]
+            stub["project"] = state["project"]
+            plans, texts = [], []
+        elif external:
             stub, plans, texts = relay_v4.plan_full(
                 state, root, meta["project_id"], targets, markdown=with_markdown,
                 source_revision=source_revision if with_markdown is not None else None,
@@ -1106,12 +975,12 @@ def _commit_model(meta, lines, body, state, command, revision, operation_id, wri
         updates.update(git_fields(git))
     if root is not None and meta["schema"] in relay_v4.EXTERNAL_SCHEMAS \
             and not p.is_external(state):
-        (state, document_state, _plans, _texts, _candidate, segments, would_compact,
+        (state, document_state, plans, _texts, _candidate, segments, would_compact,
          _ungoverned, projected, _moved, _before) = _plan_document(
             state, root, meta, meta["schema"], lines, body, updates, targets=targets,
             markdown=markdown, archive=extension_records)
     else:
-        document_state = state
+        document_state, plans = state, []
         _candidate, projected, segments, would_compact = _plan_candidate_from_state(
             lines, body, document_state, updates, meta["project_id"], markdown=markdown)
     receipt_bytes = len(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
@@ -1123,7 +992,7 @@ def _commit_model(meta, lines, body, state, command, revision, operation_id, wri
             "writer_bytes": len(writer.encode("utf-8")),
             "operation_id_bytes": len(operation_id.encode("utf-8")),
             "revision_digits": len(str(revision)), "state": model_state,
-            "patched": bool(patch)}
+            "plans": plans, "patched": bool(patch)}
 
 
 def _modelled_next_commit(lines, body, stub, meta):
@@ -1135,10 +1004,10 @@ def _modelled_next_commit(lines, body, stub, meta):
     when those arguments are supplied.
     """
     revision = int(meta["revision"]) + 1
-    model = _commit_model(meta, lines, body, stub, "resume", revision, "operation",
+    model = _commit_model(meta, lines, body, stub, "save", revision, "operation",
                           "writer", 15, now())
     limit = p.budget(meta["schema"])[0]
-    return {"modelled": True, "models": "resume", "candidate_bytes": model["candidate_bytes"],
+    return {"modelled": True, "models": "save-acquire", "candidate_bytes": model["candidate_bytes"],
             "would_fit": model["candidate_bytes"] <= limit,
             "would_compact": model["would_compact"],
             "archived_segments": model["archived_segments"],
@@ -1392,8 +1261,8 @@ def _step_summary(model, limit):
 
 
 def _next_save_cycle(lines, body, state, meta, schema, revision, *, writer="next-writer",
-                     lease_minutes=30, stamp=None):
-    """Second-order estimate: the next ordinary resume -> save cycle.
+                     lease_minutes=30, stamp=None, cycle=False):
+    """Estimate the next independent checkpoint or an explicitly requested lease cycle.
 
     Modelled with the same planner as a commit, from the state that was just
     written.  It is an estimate, never a reservation: the real commit rereads
@@ -1401,6 +1270,14 @@ def _next_save_cycle(lines, body, state, meta, schema, revision, *, writer="next
     """
     stamp = stamp or now()
     limit = p.budget(schema)[0]
+    if not cycle:
+        save = _commit_model(meta, lines, body, state, "save", revision + 1,
+                             "auto-" + "0" * 24, writer, lease_minutes, stamp)
+        step = _step_summary(save, limit)
+        return {"status": "modelled", "commands": ["save"], "mode": "save-acquire",
+                "revision": revision, "steps": [step], "would_fit": step["would_fit"],
+                "end_bytes": step["candidate_bytes"], "end_headroom_bytes": step["headroom_bytes"],
+                "would_compact": step["would_compact"], "assumptions": ["no business changes"]}
     resume_op, save_op = writer + "-resume", writer + "-save"
     first = _commit_model(meta, lines, body, state, "resume", revision + 1, resume_op,
                           writer, lease_minutes, stamp)
@@ -1553,13 +1430,14 @@ def _path_exists(root, value):
         return False
 
 
-def grade_references(root, state, project_id=None):
+def grade_references(root, state, project_id=None, task=None):
     """Per-evidence assurance for the shared verification judgement."""
     records = state.get("evidence") if isinstance(state, dict) else None
     if not isinstance(records, list):
         return {}
     return {record["id"]: _grade_reference(root, record.get("ref"), project_id)
-            for record in records if isinstance(record, dict) and "id" in record}
+            for record in records if isinstance(record, dict) and "id" in record
+            and (task is None or record["task_id"] == task)}
 
 
 def _long_record_hints(state, threshold):
@@ -1609,6 +1487,18 @@ def _patch_preview(root, args, lines, body, meta, stub, patch):
     lease_minutes = 30 if lease_minutes is None else lease_minutes
     p.require(0 < lease_minutes <= 1440, "lease must be 1 to 1440 minutes")
     p.identifier(writer)
+    standalone = not args.cycle and "prune" not in patch and (args.acquire or not lease_active(meta))
+    if (standalone or lease_active(meta)) and "prune" not in patch and args.writer and args.expected_revision is not None:
+        identity = argparse.Namespace(**vars(args))
+        identity.command, identity.acquire = "save", standalone
+        key, digest = _operation_identity(identity, patch)
+        receipts = stub["operations"] + _archive_chain(root, stub, meta)
+        prior = next((r for r in receipts if r["id"] == key), None)
+        if prior:
+            p.require(prior["hash"] == digest, "operation ID reused with different input")
+            return {"mode": "save-acquire" if standalone else "save", "replayed": True, "commands": [], "read_only": True,
+                    "current_revision": int(meta["revision"]), "revision": prior["revision"],
+                    "created_files": False, "would_fit": True, "would_commit": False}
     if getattr(args, "expected_revision", None) is not None:
         p.require(args.expected_revision == int(meta["revision"]),
                   f"revision conflict; current_revision={meta['revision']}")
@@ -1622,6 +1512,8 @@ def _patch_preview(root, args, lines, body, meta, stub, patch):
     markdown_records = None
     if schema in p.MARKDOWN_SCHEMAS:
         markdown_records = relay_v4.collect_markdown(stub, root, meta["project_id"])
+    # A modelled resume renders the Markdown as it is; the patch applies later.
+    resume_markdown = markdown_records
     if md_patch is not None:
         p.require(schema in p.MARKDOWN_SCHEMAS, "markdown changes require a v5 document (or v6)")
         markdown_records, _change = p.merge_markdown(markdown_records, md_patch)
@@ -1639,17 +1531,20 @@ def _patch_preview(root, args, lines, body, meta, stub, patch):
         raise RelayError(RELAY_PREVIEW_LEASE_CONFLICT,
                          "another writer holds a live lease; no commit can be predicted")
     is_prune = isinstance(apply_patch, dict) and "prune" in apply_patch
-    acquire = bool(getattr(args, "acquire", False))
+    acquire = standalone or args.acquire
     if acquire:
         p.require(not is_prune, "--acquire previews save, not prune")
-        p.require(getattr(args, "expected_revision", None) == revision,
+        p.require(not args.acquire or args.expected_revision == revision,
                   f"revision conflict; current_revision={revision}")
         old_git = baseline(meta)
         if old_git != git:
             p.require(getattr(args, "allow_drift", False), "Git drift detected; review before --allow-drift")
+    elif not active and baseline(meta) != git and args.expected_revision is not None:
+        p.require(args.allow_drift, "Git drift detected; review before --allow-drift")
     if (active or acquire) and not is_prune and (operation_id is None) and getattr(args, "writer", None) is not None and getattr(args, "expected_revision", None) is not None:
         identity_args = argparse.Namespace(**vars(args))
         identity_args.command = "save"
+        identity_args.acquire = acquire
         operation_id, _hash = _operation_identity(identity_args, patch)
     def forecast_id(command, expected_revision, command_patch, fallback):
         if operation_id is not None or getattr(args, "writer", None) is None or getattr(args, "expected_revision", None) is None:
@@ -1675,11 +1570,14 @@ def _patch_preview(root, args, lines, body, meta, stub, patch):
                                    patch=apply_patch, git=git, targets=resolver,
                                    markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
                                    root=root)
-            save = _commit_model(meta, lines, body, update["state"], "save", revision + 2,
-                                 (operation_id + "-save") if operation_id else "preview-save",
-                                 writer, lease_minutes, stamp, git=git, targets=resolver,
-                                 markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
-                                 root=root)
+            # A chained step starts from a document whose new objects were
+            # only planned by the steps before it, never published.
+            with obs.planned(update["plans"]):
+                save = _commit_model(meta, lines, body, update["state"], "save", revision + 2,
+                                     (operation_id + "-save") if operation_id else "preview-save",
+                                     writer, lease_minutes, stamp, git=git, targets=resolver,
+                                     markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
+                                     root=root)
             steps, mode, commands = [update, save], "update-save", ["update", "save"]
         else:
             model = _commit_model(meta, lines, body, full, "save", revision + 1,
@@ -1693,34 +1591,42 @@ def _patch_preview(root, args, lines, body, meta, stub, patch):
                      forecast_id("resume", revision, {}, "preview-resume"))
         first = _commit_model(meta, lines, body, full, "resume", revision + 1, resume_op,
                               writer, lease_minutes, stamp, git=git, targets=resolver,
-                              root=root)
+                              markdown=resume_markdown, root=root)
         if is_prune:
             prune_op = (operation_id + "-prune") if operation_id else "preview-prune"
-            update = _commit_model(meta, lines, body, first["state"], "update", revision + 2,
-                                   prune_op, writer, lease_minutes, stamp, patch=apply_patch,
-                                   git=git, targets=resolver,
-                                   markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
-                                   root=root)
+            with obs.planned(first["plans"]):
+                update = _commit_model(meta, lines, body, first["state"], "update", revision + 2,
+                                       prune_op, writer, lease_minutes, stamp, patch=apply_patch,
+                                       git=git, targets=resolver,
+                                       markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
+                                       root=root)
             save_op = ((operation_id + "-save") if operation_id else
                        forecast_id("save", revision + 2, {}, "preview-save"))
-            save = _commit_model(meta, lines, body, update["state"], "save", revision + 3,
-                                 save_op, writer, lease_minutes, stamp, git=git,
-                                 targets=resolver,
-                                 markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
-                                 root=root)
+            with obs.planned(first["plans"] + update["plans"]):
+                save = _commit_model(meta, lines, body, update["state"], "save", revision + 3,
+                                     save_op, writer, lease_minutes, stamp, git=git,
+                                     targets=resolver,
+                                     markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
+                                     root=root)
             steps, mode, commands = [first, update, save], "cycle", ["resume", "update", "save"]
         else:
             save_op = ((operation_id + "-save") if operation_id else
                        forecast_id("save", revision + 1, patch, "preview-save"))
-            second = _commit_model(meta, lines, body, first["state"], "save", revision + 2,
-                                   save_op, writer, lease_minutes, stamp, patch=apply_patch,
-                                   git=git, targets=resolver,
-                                   markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
-                                   root=root)
+            with obs.planned(first["plans"]):
+                second = _commit_model(meta, lines, body, first["state"], "save", revision + 2,
+                                       save_op, writer, lease_minutes, stamp, patch=apply_patch,
+                                       git=git, targets=resolver,
+                                       markdown=markdown_records if schema in p.MARKDOWN_SCHEMAS else None,
+                                       root=root)
             steps, mode, commands = [first, second], "cycle", ["resume", "save"]
     summaries = [_step_summary(step, limit) for step in steps]
     final_bytes = summaries[-1]["candidate_bytes"]
-    result = {"status": "modelled", "mode": mode, "commands": commands, "schema": schema,
+    drift = baseline(meta) != git
+    result = {"status": "modelled", "mode": mode, "replayed": False,
+              "estimate_only": args.writer is None or args.expected_revision is None,
+              "preconditions_met": bool(args.writer and args.expected_revision is not None
+                                        and (not drift or args.allow_drift or active)),
+              "drift": drift, "commands": commands, "schema": schema,
               "revision": revision, "steps": summaries, "final_candidate_bytes": final_bytes,
               "final_headroom_bytes": limit - final_bytes,
               "would_fit": all(step["would_fit"] for step in summaries),
@@ -1746,11 +1652,11 @@ def _patch_preview(root, args, lines, body, meta, stub, patch):
         try:
             nxt = _next_save_cycle(lines, body, steps[-1]["state"], meta, schema,
                                    steps[-1]["revision"], writer=writer,
-                                   lease_minutes=lease_minutes, stamp=stamp)
+                                   lease_minutes=lease_minutes, stamp=stamp, cycle=args.cycle)
             result["next_save_cycle_estimate"] = nxt
             if not nxt["would_fit"] or nxt["end_headroom_bytes"] < 0:
                 result["recommended_action"] = (
-                    "this save fits, but the next ordinary resume->save cycle does not; "
+                    "this save fits, but the next modelled write does not; "
                     "review capacity --input change.json and explicit archival first")
         except (RelayError, p.Invalid, fs.Error, OSError, ValueError, KeyError) as exc:
             result["next_save_cycle_estimate"] = {
@@ -1811,18 +1717,22 @@ def capacity_view(args, root):
         result["collection_hints"] = ([{"collection": "decisions", "ratio": collections["decisions"]["ratio"],
                                        "reason": "decisions exceed 40% of CURRENT; keep concise conclusions and evidence pointers"}]
                                      if collections["decisions"]["ratio"] > 0.4 else [])
+    p.require(not (args.acquire and args.cycle), "choose --cycle or --acquire")
     patch = input_patch(args) if getattr(args, "input", None) else ({} if getattr(args, "acquire", False) else None)
     if patch is not None:
+        p.require(isinstance(patch, dict), "change must be an object")
+        p.require(_matches, "derived view conflict")
         p.require(stub is not None, "v1 is read-only; migrate before previewing a patch")
         result["patch_preview"] = _patch_preview(root, args, lines, body, meta, stub, patch)
     if patch is None and all(value is not None for value in (getattr(args, "writer", None),
                                                              getattr(args, "expected_revision", None))):
-        # Model the realistic next write (a resume) so that the predicted byte
+        # Model the selected next write so that the predicted byte
         # count is the one the commit will actually produce.  The dry run runs the
         # same planning code as the commit, so with identical arguments the two
         # byte counts are equal rather than merely close.
         preview_args = argparse.Namespace(**vars(args))
-        preview_args.command = "resume"
+        preview_args.command = "resume" if args.cycle else "save"
+        preview_args.acquire = not args.cycle
         preview_args.input = None
         preview_args.no_auto_compact = False
         preview = mutate(preview_args, root, dry_run=True)
@@ -1837,7 +1747,7 @@ def capacity_view(args, root):
                      preview["operation_id"], candidate_revision))}
         result["next_commit"] = {"estimate_only": False,
                                  "excludes_new_operation_metadata": False,
-                                 "modelled": False, "models": "resume",
+                                 "modelled": False, "models": "resume" if args.cycle else "save-acquire",
                                  "candidate_bytes": preview.get("candidate_bytes", size),
                                  "replayed": replayed,
                                  "ungoverned_candidate_bytes":
@@ -1957,13 +1867,14 @@ def coverage_view(args, root):
                                baseline=observed["baseline"],
                                current_sha256=content_sha,
                                cursor=getattr(args, "acceptance_cursor", None),
+                               evidence_offset=args.evidence_offset,
                                revision=meta["revision"], schema_version=meta["schema"],
                                integrity=integrity_check(root, meta, stub,
                                                          bool(getattr(args, "verify_integrity",
                                                                   False)), state),
                                flags={"acknowledge_external":
                                       bool(getattr(args, "acknowledge_external", False)),
-                                      "evidence_assurance": grade_references(root, state, meta["project_id"])},
+                                      "evidence_assurance": grade_references(root, state, meta["project_id"], args.task)},
                                block=block)
     # The CLI contributes only its own observation of the environment and its
     # integrity/external flags; the check set and the verification record come
@@ -1975,6 +1886,78 @@ def coverage_view(args, root):
     result["schema_version"] = meta["schema"]
     scan(json.dumps(result, ensure_ascii=False), enforce_limit=False)
     return result
+
+
+def _focus_handoff(result, state, args):
+    """Return a bounded projection. Never promote a summary to a full handoff."""
+    task = result["identity"].get("task_filter")
+    tasks = {t["id"]: t for t in state["tasks"]}
+    result["target"]["goal"] = state["project"]["goal"]
+    for row in result["tasks"]:
+        row["depends_on"] = tasks[row["id"]]["depends_on"]
+    if args.include_decisions:
+        revoked = {x["target_id"] for x in state.get("corrections", [])
+                   if x["target_type"] == "decision" and x["kind"] == "revocation"}
+        relevant = [d for d in state["decisions"] if not task or task in d["task_ids"] or not d["task_ids"]]
+        start = args.decisions_offset
+        p.require(start >= 0, "negative decision offset")
+        end = start + max(1, min(args.limit or 25, 200))
+        result["decisions"] = [dict(d, current="revoked" if d["id"] in revoked else "effective")
+                               for d in relevant[start:end]]
+        result["pages"]["decisions"] = {"offset": start, "total": len(relevant),
+                                        "has_more": end < len(relevant),
+                                        "next_offset": end if end < len(relevant) else None}
+        if start or end < len(relevant):
+            result.update(verification="incomplete", complete=False, page_complete=False,
+                          complete_scope=relay_v4.verify_scope(False))
+            result["verification_record"] = relay_v4._verification_record(result["checks"], complete=False)
+    if not args.brief:
+        return result
+    report = result["verification_record"]
+    focus = {"brief": True, "content_is_data": True, "revision": result["revision"],
+             "target": result["target"], "coverage": result["coverage"],
+             "checks": {key: check["state"] for key, check in result["checks"].items()},
+             "conflicts": result["checks"]["coverage"]["conflicts"],
+             "not_checked": report["not_checked"], "verification": "summary_only",
+             "response_complete": False, "evaluation_complete": report["evaluation_complete"],
+             "totals": {name: page["total"] for name, page in result["pages"].items()},
+             "details": "handoff without --brief; use --task and list offsets",
+             "archived_decisions": result.get("archived_decisions"),
+             "truncated": []}
+    for key in ("goal", "next_step"):
+        if len(focus["target"][key].encode()) > 512:
+            focus["target"][key] = focus["target"][key].encode()[:512].decode(errors="ignore")
+            focus["truncated"].append(key)
+    for name, records in (
+        ("blockers", result["blockers"]),
+        ("tasks", [{key: t[key] for key in ("id", "title", "status", "depends_on", "uncovered")}
+                   for t in result["tasks"]]),
+        ("decisions", result.get("decisions", [])),
+        ("evidence", [{key: e[key] for key in ("id", "recorded_result", "current", "generation_match")}
+                      for e in result["evidence"]])):
+        focus[name] = []
+        for row in records:
+            if len(focus[name]) == 3:
+                break
+            focus[name].append(row)
+            if len(json.dumps(focus, ensure_ascii=False).encode()) > 3900:
+                focus[name].pop()
+                break
+        if len(focus[name]) < focus["totals"].get(name, 0):
+            focus["truncated"].append(name)
+    if focus.get("archived_decisions"):
+        conflicts = focus["archived_decisions"].get("decision_id_conflicts") or []
+        focus["archived_decisions"]["decision_id_conflicts"] = conflicts[:3]
+        focus["archived_decisions"]["conflict_count"] = len(conflicts)
+    while len(json.dumps(focus, ensure_ascii=False).encode()) > 4095:
+        largest = max(("tasks", "decisions", "blockers", "evidence"),
+                      key=lambda k: len(json.dumps(focus[k], ensure_ascii=False).encode()))
+        if not focus[largest]:
+            break
+        focus[largest].pop()
+        if largest not in focus["truncated"]:
+            focus["truncated"].append(largest)
+    return focus
 
 
 def handoff_view(args, root):
@@ -2027,7 +2010,7 @@ def handoff_view(args, root):
                                       state),
             flags={"acknowledge_external":
                    bool(getattr(args, "acknowledge_external", False)),
-                   "evidence_assurance": grade_references(root, state, meta["project_id"])},
+                   "evidence_assurance": grade_references(root, state, meta["project_id"], args.task)},
             block=block)
     except RelayError as exc:
         if "cursor" in str(exc):
@@ -2049,6 +2032,7 @@ def handoff_view(args, root):
             # Known corruption from discovery cannot coexist with a successful
             # handoff. An explicitly requested deep check already reports it.
             raise RelayError(failure, "archived decision discovery could not complete")
+    result = _focus_handoff(result, state, args)
     scan(json.dumps(result, ensure_ascii=False), enforce_limit=False)
     return result
 
@@ -2431,7 +2415,10 @@ def _progress_summary(state, baseline):
     # A gap is an uncovered acceptance row, as in handoff.unverified.
     result["gap_count"] = uncovered
     records = sorted(enumerate(state["evidence"]), key=lambda pair: (datetime.fromisoformat(pair[1]["at"].replace("Z", "+00:00")), pair[0]))
-    result["recent_evidence"] = [{"id": e["id"], "result": e["result"]} for _, e in records[-3:]]
+    result["recent_evidence"] = [{"id": e["id"], "result": e["result"],
+                                  "current": view["by_id"][e["id"]]["current"],
+                                  "generation_match": view["by_id"][e["id"]]["generation_match"]}
+                                 for _, e in records[-3:]]
     result["handoff_hint"] = "handoff" + (" --task " + current_id if current_id else "") + " --limit 5"
     result["archived_decisions_hint"] = "archive" + (" --task " + current_id if current_id else "")
     return result
@@ -2451,7 +2438,8 @@ def status(args, root):
     size = len(doc.encode("utf-8"))
     limit, trigger, target = p.budget(meta["schema"])
     archive = _archive_info(root, stub, meta)
-    objects = _objects_info(root, meta, stub)
+    objects = ({"integrity": "ok" if meta["schema"] in p.EXTERNAL_SCHEMAS else "not_configured"}
+               if getattr(args, "brief", False) else _objects_info(root, meta, stub))
     read_budget = obs.Budget()
     state, object_error = _resolve_for_read(root, meta, stub, read_budget)
     objects["objects_checked"] = (read_budget.files
@@ -2547,7 +2535,8 @@ def status(args, root):
     if archive_summary is not None:
         result["archive"] = archive_summary
     if resolved:
-        result.update(p.summary(state, git))
+        if not getattr(args, "brief", False):
+            result.update(p.summary(state, git))
         schema = (meta["schema"] if meta["schema"] in relay_v4.EXTERNAL_SCHEMAS
                   else p.SCHEMA_V3)
         preview_state, planned, would_compact = _plan_compaction(stub, meta["project_id"],
@@ -2952,7 +2941,8 @@ def mutate(args, root, dry_run=False):
             markdown=markdown_records, source_revision=int(meta["revision"]),
             force=(args.command == "compact" or migrate_to_v4 or migrate_to_v3
                    or migrate_to_v5 or migrate_to_v6),
-            automatic=auto_enabled, archive=extension_records)
+            automatic=auto_enabled, archive=extension_records,
+            unchanged=state if args.command in ("save", "update") and set(patch) <= {"project"} else None)
         # Every new persistence path is secret scanned before anything is
         # published: object payloads, index nodes and manifests.
         for scan_text in scan_texts:
@@ -3062,7 +3052,9 @@ def mutate(args, root, dry_run=False):
 
 
 def parser():
+    from package_skill import VERSION
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--version", action="version", version="project-continuity " + VERSION + " (v2-v6)")
     sub = result.add_subparsers(dest="command", required=True)
     for command in ("init", "status", "validate", "resume", "update", "save", "prune", "compact",
                     "migrate", "recover", "export", "verify", "capacity", "coverage", "handoff",
@@ -3113,6 +3105,7 @@ def parser():
                              help="run every remaining migration step in order, each as its own commit")
             cmd.add_argument("--source-sha256")
         if command == "capacity":
+            cmd.add_argument("--cycle", action="store_true", help="model multi-step lease work")
             cmd.add_argument("--extension-limit", type=int, default=10, help="largest user extension keys to list (1 to 100)")
             cmd.add_argument("--writer")
             cmd.add_argument("--expected-revision", type=int)
@@ -3123,6 +3116,7 @@ def parser():
             cmd.add_argument("--long-record-threshold", type=int, default=None,
                              help="UTF-8 byte threshold for the non-blocking long-record hint")
         if command == "coverage":
+            cmd.add_argument("--evidence-offset", type=int, default=0)
             cmd.add_argument("--task")
             cmd.add_argument("--limit", type=int, default=20)
             cmd.add_argument("--acceptance-cursor", default=None,
@@ -3132,6 +3126,9 @@ def parser():
             cmd.add_argument("--acknowledge-external", action="store_true",
                              help="declare that external references were checked outside the CLI")
         if command == "handoff":
+            cmd.add_argument("--brief", action="store_true", help="bounded task handoff")
+            cmd.add_argument("--include-decisions", action="store_true")
+            cmd.add_argument("--decisions-offset", type=int, default=0)
             cmd.add_argument("--task")
             cmd.add_argument("--limit", type=int, default=25)
             cmd.add_argument("--offset", type=int, default=0)
@@ -3434,7 +3431,9 @@ def main(argv=None):
         # Successful writes report a history path; reject sensitive roots before
         # creating any state, rather than discovering unsafe output postcommit.
         scan(str(root))
-        result = dispatch(args, root)
+        with (obs.read_session() if args.command in ("handoff", "coverage", "validate", "status")
+              else nullcontext()):
+            result = dispatch(args, root)
         output = json.dumps(result, ensure_ascii=False)
         # CLI diagnostics may legitimately be larger than CURRENT.md (for
         # example status includes task summaries); the relay document limit

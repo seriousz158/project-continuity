@@ -459,8 +459,8 @@ class V5OperationalTests(V5Case):
         self.v4_project()
         self.to_v5()
         revision = self.call("status")[1]["revision"]
-        preview = self.call("capacity", "--writer", "w", "--expected-revision", str(revision),
-                            "--operation-id", "next-1")[1]
+        preview = self.call("capacity", "--cycle", "--writer", "w", "--expected-revision",
+                            str(revision), "--operation-id", "next-1")[1]
         self.assertFalse(preview["next_commit"]["estimate_only"])
         self.assertTrue(preview["next_commit"]["would_fit"])
         self.assertLessEqual(preview["next_commit"]["candidate_bytes"], OBSERVATION_TARGET)

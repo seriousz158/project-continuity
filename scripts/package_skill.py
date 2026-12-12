@@ -30,6 +30,7 @@ FILES = (
     "references/commands.md",
     "references/protocol.md",
     "scripts/cli_v2.py",
+    "scripts/document.py",
     "scripts/git_state.py",
     "scripts/migrate_compare.py",
     "scripts/objectstore.py",
