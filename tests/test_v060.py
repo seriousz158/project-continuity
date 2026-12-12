@@ -84,7 +84,8 @@ class BriefTests(Case):
         self.assertEqual(summary["current_task"], {"id": "t", "status": "todo"})
         self.assertEqual(summary["current_task_uncovered"], 1)
         self.assertEqual(summary["gap_count"], 1)
-        self.assertEqual(summary["recent_evidence"], [{"id": "e", "result": "pass"}])
+        self.assertEqual(summary["recent_evidence"], [{"id": "e", "result": "pass",
+                                                      "current": "effective", "generation_match": True}])
         self.assertLessEqual(len(json.dumps(brief, ensure_ascii=False).encode()), 3072)
         self.assertEqual((self.root / ".relay/CURRENT.md").read_bytes(), before)
         # Timestamps have offsets: lexical order is not chronological order.
@@ -266,11 +267,11 @@ class OperationTests(Case):
         self.assertEqual(list((self.root / ".relay/history").iterdir()), [])
 
     def test_capacity_auto_resume_predicts_actual_bytes(self):
-        preview = self.call("capacity", "--writer", "a", "--expected-revision", "0")
+        preview = self.call("capacity", "--cycle", "--writer", "a", "--expected-revision", "0")
         result = self.write()
         self.assertEqual(preview["next_commit"]["model"]["operation_id"], result["operation_id"])
         self.assertEqual(preview["next_commit"]["candidate_bytes"], result["capacity"]["used_bytes"])
-        replay = self.call("capacity", "--writer", "a", "--expected-revision", "0")
+        replay = self.call("capacity", "--cycle", "--writer", "a", "--expected-revision", "0")
         self.assertTrue(replay["next_commit"]["replayed"])
         self.assertEqual(replay["next_commit"]["candidate_bytes"], result["capacity"]["used_bytes"])
         self.assertEqual(replay["next_commit"]["model"]["revision"], 1)
@@ -286,7 +287,7 @@ class OperationTests(Case):
         self.assertEqual(model["model"]["operation_ids"], [result["operation_id"]])
         self.assertEqual(model["final_candidate_bytes"], result["capacity"]["used_bytes"])
         with mock.patch.object(cli, "now", return_value=frozen):
-            cycle = self.call("capacity", "--writer", "a", "--expected-revision", "1", patch=patch)["patch_preview"]
+            cycle = self.call("capacity", "--cycle", "--writer", "a", "--expected-revision", "1", patch=patch)["patch_preview"]
             resumed = self.write(revision=1)
             saved = self.write("save", 2, patch=patch)
         self.assertEqual(cycle["model"]["operation_ids"], [resumed["operation_id"], saved["operation_id"]])
@@ -379,3 +380,42 @@ class ExtensionsTests(Case):
     def test_extension_limit_is_bounded(self):
         result = self.call("capacity", "--extension-limit", "0", expected=2)
         self.assertIn("extension-limit", result["error"])
+
+
+class FocusTests(Case):
+    def test_focus_and_replay(self):
+        patch = {"tasks": [{"id": "t", "title": "work", "acceptance": ["ok"]}],
+                 "project": {"current_task": "t", "next_step": "check"},
+                 "decisions": [{"id": "d", "task_ids": ["t"], "reason": "fixture",
+                                "conclusion": "keep format"}]}
+        args = ("--writer", "a", "--expected-revision", "0")
+        preview = self.call("capacity", *args, patch=patch)["patch_preview"]
+        self.assertEqual(preview["mode"], "save-acquire")
+        self.call("save", "--acquire", *args, patch=patch)
+        self.assertTrue(self.call("capacity", *args, patch=patch)["patch_preview"]["replayed"])
+        focus = self.call("handoff", "--task", "t", "--brief", "--include-decisions")
+        self.assertEqual(focus["decisions"][0]["conclusion"], "keep format")
+        self.assertEqual(focus["target"]["next_step"], "check")
+        self.assertLessEqual(len(json.dumps(focus).encode()), 4096)
+        result = self.write("save", 1, extra=("--acquire",), patch={"project": {"next_step": "next"}})
+        self.assertEqual(result["objects"]["planned"], 0)
+
+    def test_lean_handoff(self):
+        self.write("save", extra=("--acquire",), patch={
+            "tasks": [{"id": "t", "title": "test", "acceptance": ["ok"]}]})
+        for batch in range(6):
+            self.write("save", batch+1, extra=("--acquire",), patch={
+                "evidence": [{"id": f"e{batch}-{j}", "task_id": "t", "result": "pass",
+                              "check": "unit", "acceptance": ["ok"], "ref": "proof",
+                              "at": "2026-10-11T00:00:00Z"} for j in range(50)]})
+        for batch in range(3):
+            keys = [f"k{batch}-{i}" for i in range(100)]
+            self.write("save", 7+batch*2, extra=("--acquire",), patch={"extensions": dict.fromkeys(keys, "v")})
+            self.write("save", 8+batch*2, extra=("--acquire",), patch={"extensions": dict.fromkeys(keys)})
+        with mock.patch.object(cli.fs, "read_bytes", wraps=cli.fs.read_bytes) as reads:
+            result = self.call("handoff", "--task", "t", "--limit", "5", "--verify-integrity")
+            self.assertTrue(result["checks"]["integrity"]["verified"])
+            self.assertLessEqual(reads.call_count, 800)
+        focus = self.call("handoff", "--task", "t", "--brief", "--include-decisions")
+        self.assertLessEqual(len(json.dumps(focus).encode()), 4096)
+        self.assertFalse(focus["response_complete"])

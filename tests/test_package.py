@@ -20,7 +20,9 @@ class PackageTests(unittest.TestCase):
         import cli_v2
         import argparse
         skill = (ROOT / "SKILL.md").read_bytes()
-        self.assertLessEqual(len(skill), 5120)
+        lf = skill.replace(b"\r\n", b"\n")
+        self.assertLessEqual(len(lf), 5120)
+        self.assertLessEqual(len(lf.replace(b"\n", b"\r\n")), 5120)
         routes = next(action for action in cli_v2.parser()._actions
                       if isinstance(action, argparse._SubParsersAction)).choices
         for command in routes:
@@ -74,16 +76,8 @@ class PackageTests(unittest.TestCase):
             status = run("status", "--root", project)
             self.assertEqual(status["revision"], 2)
             self.assertIsNone(status["writer"])
-            for test_file in sorted(
-                Path(name).name for name in package_skill.FILES
-                if name.startswith("tests/test_") and name != "tests/test_package.py"
-            ):
-                tests = subprocess.run(
-                    [sys.executable, "-m", "unittest", "discover", "-s", "tests",
-                     "-p", test_file, "-v"],
-                    cwd=extracted, capture_output=True, text=True, env=env,
-                )
-                self.assertEqual(tests.returncode, 0, tests.stdout + tests.stderr)
+            # CI runs full discovery in the unpacked artifact as its own step.
+            self.assertTrue(run("status", "--brief", "--root", project)["brief"])
             self.assertFalse(any(path.name == "__pycache__" for path in extracted.rglob("*")))
             self.assertNotIn(str(ROOT), "\n".join(
                 (extracted / name).read_text(encoding="utf-8")

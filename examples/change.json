@@ -1,5 +1,7 @@
 {
   "project": {
+    "status": "active",
+    "current_task": "parser-tests",
     "goal": "Ship a verified parser",
     "next_step": "Run the malformed-input regression suite"
   },

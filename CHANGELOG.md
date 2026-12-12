@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add bounded task handoffs with optional decisions, CLI version reporting
+  and explicit capacity --cycle previews. Model independent saves by default.
+- Fix chained previews with per-call planned objects. Reuse verified reads
+  within one command and skip object planning for project-only edits.
+- Run source pytest and unpacked-package unittest separately in CI.
+
 - Fix: preserve blocker scope during archival, pruning, filtering and recovery.
   Protect protocol metadata, typed IDs and individual project outcomes.
 - Fix: prevent empty, partial, conflicting or caller-declared evidence from

@@ -4,10 +4,10 @@
 the task done: completion also requires immutable passing evidence covering its
 acceptance condition at the task's current generation.
 
-Use it only with an active writer lease and a freshly read expected revision:
+Record the checkpoint with the revision from your current context:
 
 ```bash
-python scripts/write_current.py update --root <project> \
+python scripts/write_current.py save --acquire --root <project> \
   --writer agent-a --expected-revision <n> --operation-id <unique-id> \
   --input examples/change.json
 ```
@@ -18,10 +18,14 @@ takes exactly `id`, `task_id`, `check`, `result` (`pass`, `fail` or `not_run`),
 `at` (a timestamp with a timezone), `ref` and `acceptance`; the CLI records the
 Git baseline and the task generation itself.
 
-Before writing, preview the exact patch without touching anything:
+This example does not run tests. Without tests/test_parser.py the recorded
+pass is self-reported, not verified. In a real project run the test first,
+check the actual result and cite the local report, not this example.
+
+Optional read-only preview:
 
 ```bash
-python scripts/write_current.py capacity --root <project> \
+python scripts/write_current.py capacity --acquire --expected-revision <n> --root <project> \
   --writer agent-a --input examples/change.json
 ```
 

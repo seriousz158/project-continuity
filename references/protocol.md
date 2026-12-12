@@ -77,7 +77,7 @@ never require writing to a full disk.
 Optional v4 extensions:
 
   * extensions.ac_map — deterministic, persistent acceptance-condition ids
-    (ac-<128-bit prefix of sha256(task_id + NUL + condition text)>), the
+    (ac-<64-bit prefix of sha256(task_id + NUL + condition text)>), the
     original text unchanged; "coverage" prints the
     evidence x acceptance x generation matrix.
   * extensions.blocker_scope — a versioned scope for a blocker.  A blocker
@@ -276,7 +276,7 @@ CURRENT replacement, so verification and commit cannot drift apart.
 `.relay/CURRENT.md` contains a schema from `project-continuity/v2` to
 `project-continuity/v6` (`init` writes v6; `init --schema v2` the legacy inline
 format), metadata, one authoritative JSON block, and one derived Markdown view. The view is regenerated from JSON and is never
-parsed as state. The maximum document size is 64 KiB. History snapshots are
+parsed as state. The protocol ceiling is 64 KiB; v4+ commits are limited to 32 KiB. History snapshots are
 append-only records of prior revisions.
 
 When the candidate reaches 80% of the limit, the CLI automatically keeps the
@@ -291,8 +291,8 @@ successful compaction is 70%; if business content alone does not fit, the
 write fails closed.
 
 After explicit initialization, `CURRENT.md` is the sole authority for a new
-project's current progress. For an existing project, built-in migration handles
-only the v1 relay document format; it cannot map arbitrary business JSON or
+project's current progress. For an existing project, unflagged migration converts
+v1 to v2; it cannot map arbitrary business JSON or
 replace project verifier readers. `migrate --apply` sets
 `extensions.migration.mapping_review_required=true`. Report that state as
 `UNVERIFIED`, retain the prior business authority, and do not call the project

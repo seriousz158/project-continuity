@@ -63,8 +63,8 @@ def _page(limit, offset, total):
 
 def parse_envelope(document_text):
     """Read-only front matter plus managed body.  Never a completed state."""
-    import cli_v2
-    _lines, body, meta = cli_v2.split(document_text)
+    import document as codec
+    _lines, body, meta = codec.split(document_text)
     return meta, body
 
 
@@ -814,16 +814,17 @@ def coverage(state, project_id, task_id=None, limit=20, baseline=None, current_s
     if cursor_task is not None:
         _require(any(task["id"] == cursor_task for task in selected),
                  "acceptance cursor task is missing")
+    detail = kwargs.get("evidence_offset", 0)
+    _require(detail >= 0, "negative evidence offset")
     rows, all_rows, span = [], [], 0
     for task in selected:
-        task_rows = p.acceptance_coverage(state, task, view=view, limit=limit)
+        task_rows = p.acceptance_coverage(state, task, view=view, limit=limit, offset=detail)
         all_rows.extend(task_rows)
         span += len(task_rows)
         start = cursor_offset if cursor_task is not None else 0
         for position, row in enumerate(task_rows[start:start + limit]):
-            covering = [item for item in view["records"]
-                        if item["task_id"] == row["task_id"]
-                        and row["text"] in item["acceptance"]]
+            covering = [view["by_id"][key] for key in
+                        view["by_condition"].get(row["task_id"], {}).get(row["text"], ())]
             row = dict(row)
             row.update({
                 "persisted": row["ac_id"] in mapped.get(row["task_id"], set()),
@@ -838,11 +839,11 @@ def coverage(state, project_id, task_id=None, limit=20, baseline=None, current_s
                               "contributes": item["contributes"], "reason": item["reason"],
                               "baseline": item["baseline"],
                               "baseline_reason": item["baseline_reason"]}
-                             for item in covering[:limit]],
+                             for item in covering[detail:detail + limit]],
                 "assurance": lowest_assurance(evidence_assurance(flags, key)
                                               for key in row["contributors"]),
                 "evidence_total": len(covering), "truncated": len(covering) > limit,
-                "evidence_page": _page(limit, 0, len(covering))})
+                "evidence_page": _page(limit, detail, len(covering))})
             row["verified"] = row["verified"] and row["assurance"] != "claimed"
             rows.append(row)
     offset = cursor_offset if cursor_task is not None else 0
@@ -850,9 +851,13 @@ def coverage(state, project_id, task_id=None, limit=20, baseline=None, current_s
     next_cursor = (mint_cursor(identity, task_id, offset + len(rows))
                    if task_id is not None and offset + len(rows) < span else None)
     checks = _verification_checks(state, view, all_rows, baseline, integrity, flags, block)
-    complete = (offset == 0 and len(rows) == span
+    complete = (offset == 0 and detail == 0 and len(rows) == span
                 and not any(row["truncated"] or row["withdrawn_page"]["has_more"] for row in rows))
     record = _verification_record(checks, complete=complete)
+    for row in rows:
+        for field in ("contributors", "recorded_contributors", "conflicts"):
+            row[field + "_total"] = len(row[field])
+            row[field] = row[field][detail:detail + limit]
     return {"schema": COVERAGE_SCHEMA, "project_id": project_id, "task_filter": task_id,
             "content_sha256": current_sha256,
             "baseline_source": "captured" if baseline is not None else "not_checked",
@@ -935,6 +940,10 @@ def handoff(state, meta, project_id, current_sha256, task_id=None, limit=25, off
         returned_ids.append(task["id"])
         uncovered_all.extend(_gap(row, task) for row in gaps)
         described = [_describe(row, start + position) for position, row in enumerate(window)]
+        for item in described:
+            for field in ("contributors", "recorded_contributors", "conflicts"):
+                item[field + "_total"] = len(item[field])
+                item[field] = item[field][evidence_offset:evidence_offset + evidence_limit]
         end = start + len(window)
         page = {"offset": start, "limit": limit, "total": len(rows),
                 "has_more": end < len(rows), "cursor": addressed,

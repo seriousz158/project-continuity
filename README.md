@@ -30,7 +30,7 @@ decisions, and exact next step in one reviewable file:
 The file contains authoritative structured JSON and a generated Markdown view.
 Agents read the same state, writes use revision checks and a writer lease, and a
 formal handoff releases that lease for the next agent. When the file approaches
-the 64 KiB limit, old operation receipts are archived synchronously and
+its schema limit (32 KiB for v4+), old operation receipts are archived synchronously and
 losslessly; project records are never truncated. No chat replay, daemon,
 database, cloud service, or model call is required.
 
@@ -183,7 +183,7 @@ python scripts/write_current.py compact --apply --root /path/to/project \
 `compact` without `--apply` is read-only. A one-off `--no-auto-compact` option
 is available on `resume`, `update`, and `save`; it never bypasses the hard
 limit. History snapshots and unreferenced objects are never deleted
-automatically; `gc` reports what could be freed and `gc --apply` (with the live
+automatically; `gc` reports what could be freed and `gc --apply --plan-id <id>` (with the live
 lease) deletes snapshots beyond the newest 50 and objects nothing kept reaches.
 
 For an explicit cross-client transfer, export and verify a controlled bundle;
@@ -212,7 +212,7 @@ reviewed Git drift.
 | Upgrade an existing relay | Back up `.relay/` → `migrate --to-latest` dry run → review steps and source hash → explicit apply |
 | Convert a v1 relay document | `migrate --to-latest` (or `migrate`) → review `mapping_review_required` before cutover |
 | Read archived history | `archive` to list, `archive --id <record-id>` for one record verbatim |
-| Reclaim disk space | `gc` report → review → `gc --apply` with the live lease |
+| Reclaim disk space | `gc` report → review → `gc --apply --plan-id <id>` with the live lease |
 | Check how strong the evidence is | `coverage`: `assurance` per row; `verified` needs references that resolve |
 | Repair after interruption | `status` + `validate` → `recover` only after lease expiry |
 
@@ -228,9 +228,9 @@ reviewed Git drift.
 | Evidence-backed completion | Acceptance coverage and task generation are validated |
 | Crash-safe commit | Prior-version snapshot, temporary file, sync, and atomic replacement |
 | Bounded protocol growth | At 80% capacity receipts move to a content-addressed chain in batches; on v6 finished records move to a lossless cold archive |
-| Honest verification | Each evidence reference is graded `claimed` to `externally_checked`; `verified` is never claimed for self-reported references |
+| Honest verification | Each evidence reference is graded `claimed` to `ref_bound`; `verified` is never claimed for self-reported references |
 | Git-aware resume | Branch, HEAD, index, tracked bytes, dirty and untracked state are distinguished |
-| Conservative input handling | Path/link checks, 64 KiB document limit, and common-secret detection |
+| Conservative input handling | Path/link checks, 32 KiB from v4, and common-secret detection |
 
 These protections coordinate cooperating local processes. They do **not** form a
 distributed lock against another machine or a malicious process with equal OS
@@ -252,7 +252,7 @@ executed externally. Those outcomes are recorded separately.
 
 ## Migration
 
-The built-in migration handles only the v1 relay format. It does not infer an
+Unflagged migration converts v1 to v2; use --to-latest for later steps. It does not infer an
 arbitrary project schema or rewrite project verifier logic.
 
 ```bash
@@ -325,7 +325,7 @@ from the installed directory.
 
 ## Verification
 
-The `v0.6.0` suite covers 287 tests, including the v6 cold archive and its
+The `v0.6.0` suite covers the v6 cold archive and its
 lossless migration, receipt batching, garbage collection, evidence assurance,
 archived retries, injected storage failures, and clean package execution.
 The [CI matrix](https://github.com/seriousz158/project-continuity/actions/workflows/ci.yml)
@@ -354,7 +354,7 @@ SHA-256 sidecar. It refuses to overwrite an existing archive or checksum.
 
 ## Project status
 
-- Latest stable release: [`v0.2.0`](https://github.com/seriousz158/project-continuity/releases/tag/v0.2.0)
+- Latest stable release: [`v0.5.0`](https://github.com/seriousz158/project-continuity/releases/tag/v0.5.0)
 - Runtime dependencies: Python standard library only
 - Default mode: local, explicit, no background service
 - License: [MIT](LICENSE)
@@ -381,3 +381,5 @@ Brief reduces output, not integrity I/O; it cannot replace completion gates.
 Capacity extension/tombstone hints never archive or delete anything. Existing
 relay discovery does not prove automatic loading in every client. The 12-job CI
 matrix is a configured target, not a claim that an unpublished build passed it.
+
+Use `--version` to identify the CLI. For task context, use `handoff --task <id> --brief --include-decisions`. Follow truncation hints before drawing conclusions. Use `capacity --cycle` for a multi-step lease preview.

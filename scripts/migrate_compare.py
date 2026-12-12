@@ -35,8 +35,8 @@ MANAGED_EXTENSIONS = ("compaction", "migration", "migration_v5", "migration_v6",
 
 
 def _document_parts(text):
-    import cli_v2
-    lines, body, meta = cli_v2.split(text)
+    import document
+    lines, body, meta = document.split(text)
     return body, meta
 
 
@@ -55,10 +55,10 @@ def logical_state(text, root=None):
         if root is None:
             raise ValueError("an external document needs an explicit project root")
         state = relay_v4.resolve(text, root)
-        import cli_v2
+        import document
         _, stub, matches = relay_v4.envelope_state(text)
         p.require(matches, "derived view conflict")
-        meta["receipt_records"] = cli_v2._archive_chain(root, stub, meta)
+        meta["receipt_records"] = document._archive_chain(root, stub, meta)
         meta["cold_ids"] = {}
         meta["extension_history"] = []
         if schema in p.ARCHIVE_SCHEMAS:
@@ -156,7 +156,7 @@ def compare(before_text, after_text, root=None):
 
 
 def _operation_report(before_state, after_state, before_meta, after_meta, root):
-    import cli_v2
+    import document
 
     def records(state, meta):
         # Validate the original stub, not a hot/cold union with a hot-only AC map.
@@ -164,7 +164,7 @@ def _operation_report(before_state, after_state, before_meta, after_meta, root):
         if state["extensions"].get("compaction", {}).get("head") and root is None:
             raise ValueError("archived receipts require an explicit project root")
         if meta["schema"] not in p.EXTERNAL_SCHEMAS and root is not None:
-            archived = cli_v2._archive_chain(root, state, meta)
+            archived = document._archive_chain(root, state, meta)
         return {row["id"]: row for row in state["operations"] + archived}, len(archived)
 
     left, _ = records(before_state, before_meta)

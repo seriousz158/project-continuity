@@ -539,13 +539,16 @@ class V4SafetyTests(V4Case):
             ("history", mock.patch.object(cli.fs, "atomic", side_effect=history_failure)),
             ("current", mock.patch.object(cli.fs, "atomic", side_effect=current_failure)),
         )
+        # Project-only edits skip object publication. Exercise a new object.
+        change = {"project": {"next_step": "cut"},
+                  "evidence": [self.entry(["condition one"], eid="ev-cut")]}
         for name, patcher in cuts:
             with patcher:
-                code, _out, _err = self.call(*args, patch={"project": {"next_step": "cut"}},
+                code, _out, _err = self.call(*args, patch=change,
                                              expect=None)
             self.assertEqual(code, 2, name)
             self.assertEqual(current.read_bytes(), before, name)
-        self.assertEqual(self.call(*args, patch={"project": {"next_step": "cut"}})[0], 0)
+        self.assertEqual(self.call(*args, patch=change)[0], 0)
         self.assertNotEqual(current.read_bytes(), before)
         self.assertEqual(self.call("validate")[0], 0)
 

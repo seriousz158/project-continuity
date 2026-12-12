@@ -26,7 +26,7 @@
 .relay/CURRENT.md
 ```
 
-文件内部由权威的结构化 JSON 和自动生成的 Markdown 视图组成。所有 Agent 读取同一状态；写入经过 revision 校验和 writer lease；正式交接会释放 lease，让下一位 Agent 安全接棒。接力文件接近 64 KiB 上限时，CLI 会在同一锁内无损归档旧操作回执，不会截断项目记录。整个流程不依赖聊天回放、后台服务、数据库、云服务或模型调用。
+文件内部由权威的结构化 JSON 和自动生成的 Markdown 视图组成。所有 Agent 读取同一状态；写入经过 revision 校验和 writer lease；正式交接会释放 lease，让下一位 Agent 安全接棒。接力文件接近格式上限（v4 起为 32 KiB）时，CLI 会在同一锁内无损归档旧操作回执，不会截断项目记录。整个流程不依赖聊天回放、后台服务、数据库、云服务或模型调用。
 
 ## 为什么需要它
 
@@ -136,7 +136,7 @@ python scripts/write_current.py compact --apply --root /path/to/project \
   --writer agent-a --expected-revision <n> --operation-id compact-001
 ```
 
-不带 `--apply` 的 `compact` 完全只读。`resume`、`update` 和 `save` 支持单次 `--no-auto-compact`，但不会绕过硬上限。history 快照和不再被引用的对象不会被自动删除：`gc` 报告可以释放多少空间，`gc --apply`（需持有 lease）删除最新 50 个以外的快照，以及任何保留版本都不再引用的对象。
+不带 `--apply` 的 `compact` 完全只读。`resume`、`update` 和 `save` 支持单次 `--no-auto-compact`，但不会绕过硬上限。history 快照和不再被引用的对象不会被自动删除：`gc` 报告可以释放多少空间，`gc --apply --plan-id <id>`（需持有 lease）删除最新 50 个以外的快照，以及任何保留版本都不再引用的对象。
 
 如需明确地跨客户端传递，可导出并校验受控交接包；history、inbox、锁和备份仍保留在本地：
 
@@ -161,7 +161,7 @@ python scripts/write_current.py verify --bundle /tmp/project-continuity-handoff.
 | 升级已有 relay | 备份 `.relay/` → `migrate --to-latest` dry-run → 审查步骤和源哈希 → 显式 apply |
 | 转换 v1 relay | `migrate --to-latest`（或 `migrate`）→ 切换前复核 `mapping_review_required` |
 | 查看归档历史 | `archive` 列表，`archive --id <记录 ID>` 原样取回单条 |
-| 回收磁盘空间 | `gc` 报告 → 审查 → 持有 lease 时 `gc --apply` |
+| 回收磁盘空间 | `gc` 报告 → 审查 → 持有 lease 时 `gc --apply --plan-id <id>` |
 | 判断证据强度 | `coverage` 每行的 `assurance`；引用能解析到才会 `verified` |
 | 中断后修复 | `status` + `validate` → lease 过期后才 `recover` |
 
@@ -177,9 +177,9 @@ python scripts/write_current.py verify --bundle /tmp/project-continuity-handoff.
 | 完成必须有证据 | 校验验收覆盖和任务 generation |
 | 崩溃安全提交 | 旧版本快照、临时文件、同步和原子替换 |
 | 协议增长有界 | 达到 80% 容量时回执分批写入内容寻址归档链；v6 还会把已完成记录移入无损冷归档 |
-| 验证结论不夸大 | 每条证据引用分级（`claimed` 到 `externally_checked`），只是自述的引用不会被报告为 verified |
+| 验证结论不夸大 | 每条证据引用分级（`claimed` 到 `ref_bound`），只是自述的引用不会被报告为 verified |
 | 接棒时识别 Git 漂移 | 分开识别 branch、HEAD、index、tracked bytes、dirty 与 untracked |
-| 保守处理输入 | 路径/链接检查、64 KiB 上限和常见秘密扫描 |
+| 保守处理输入 | 路径/链接检查、v4 起 32 KiB 上限和常见秘密扫描 |
 
 这些保护只协调共享同一本地目录的合作进程，不是跨机器分布式锁，也不声称能够对抗具有同等操作系统权限的恶意进程。
 
@@ -193,7 +193,7 @@ python scripts/write_current.py verify --bundle /tmp/project-continuity-handoff.
 
 ## 迁移
 
-内置迁移只处理 v1 relay 格式，不会推断任意业务 schema，也不会改写项目 verifier。
+无参数迁移把 v1 转为 v2；后续升级用 --to-latest，不会推断任意业务 schema，也不会改写项目 verifier。
 
 ```bash
 # 预览：零写入
@@ -243,7 +243,7 @@ python scripts/write_current.py --help
 
 ## 验证情况
 
-`v0.6.0` 包含 287 项测试，覆盖 v6 冷归档及其无损迁移、回执分批、垃圾回收、证据分级、历史重试、存储故障注入和干净发行包运行。
+`v0.6.0` 测试覆盖 v6 冷归档及其无损迁移、回执分批、垃圾回收、证据分级、历史重试、存储故障注入和干净发行包运行。
 [CI 矩阵](https://github.com/seriousz158/project-continuity/actions/workflows/ci.yml)
 覆盖 macOS、Linux、Windows × Python 3.11–3.14；具体提交的结果见 Release Notes。
 私有历史快照容量演练保留了项目记录与自定义正文，没有应用待处理业务补丁，也不代表真实项目切换。
@@ -267,7 +267,7 @@ python scripts/package_skill.py /tmp/project-continuity-v0.6.0.zip
 
 ## 项目状态
 
-- 最新稳定版本：[`v0.2.0`](https://github.com/seriousz158/project-continuity/releases/tag/v0.2.0)
+- 最新稳定版本：[`v0.5.0`](https://github.com/seriousz158/project-continuity/releases/tag/v0.5.0)
 - 运行依赖：仅 Python 标准库
 - 默认模式：本地、显式、没有后台服务
 - 许可证：[MIT](LICENSE)
@@ -286,3 +286,5 @@ resume/update/save 未提供 operation-id 时复用现有回执指纹生成稳�
 要求不变。brief 只减少输出量，不减少完整性读取，也不替代完成门禁。
 容量、墓碑和历史提示从不自动归档或删除。客户端自动发现尚需单独实测；
 12 个 CI job 是配置目标，不代表未推送的版本已经远端通过。
+
+用 `--version` 核对程序版本。查看任务上下文用 `handoff --task <id> --brief --include-decisions`，有截断时展开详情再判断。跨步骤租约预览用 `capacity --cycle`。

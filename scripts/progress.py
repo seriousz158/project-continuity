@@ -789,7 +789,13 @@ def evidence_view(state, baseline=None, targets=None):
         by_id[item["id"]] = item
         counts[current] = counts.get(current, 0) + 1
         counts["contributing"] += 1 if item["contributes"] else 0
+    by_condition = {}
+    for item in records:
+        bucket = by_condition.setdefault(item["task_id"], {})
+        for condition in set(item["acceptance"]):
+            bucket.setdefault(condition, []).append(item["id"])
     return {"schema": EVIDENCE_VIEW_SCHEMA, "count": len(records), "records": records,
+            "by_condition": by_condition,
             "by_id": by_id, "counts": counts,
             "revoked": sorted([list(key) for key in revoked]),
             "superseded": {key[0] + ":" + key[1]: value[1]
@@ -807,9 +813,8 @@ def acceptance_coverage(state, task, view=None, baseline=None, targets=None,
     rows = []
     for position, condition in enumerate(task["acceptance"]):
         contributors, recorded, withdrawn, failed = [], [], [], []
-        for item in view["records"]:
-            if item["task_id"] != task["id"] or condition not in item["acceptance"]:
-                continue
+        for key in view["by_condition"].get(task["id"], {}).get(condition, ()):
+            item = view["by_id"][key]
             if (item["recorded_result"] == "fail" and item["generation_match"]
                     and item["current"] == CURRENT_EFFECTIVE):
                 failed.append(item["id"])
