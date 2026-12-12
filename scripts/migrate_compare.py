@@ -24,7 +24,7 @@ import json
 import sys
 from pathlib import Path
 
-import objectstore as obs
+from relay_errors import RelayError
 import progress as p
 import storage as fs
 import v4 as relay_v4
@@ -55,12 +55,19 @@ def logical_state(text, root=None):
         if root is None:
             raise ValueError("an external document needs an explicit project root")
         state = relay_v4.resolve(text, root)
+        import cli_v2
+        _, stub, matches = relay_v4.envelope_state(text)
+        p.require(matches, "derived view conflict")
+        meta["receipt_records"] = cli_v2._archive_chain(root, stub, meta)
+        meta["cold_ids"] = {}
+        meta["extension_history"] = []
         if schema in p.ARCHIVE_SCHEMAS:
             _meta, stub, _matches = relay_v4.envelope_state(text)
             for record in relay_v4.collect_archive(stub, root, meta["project_id"]):
                 if record["collection"] == "extensions":
-                    state["extensions"][record["record"]["key"]] = record["record"]["value"]
+                    meta["extension_history"].append(record)
                 else:
+                    meta["cold_ids"].setdefault(record["collection"], []).append(record["record_id"])
                     state.setdefault(record["collection"], []).append(record["record"])
             state.pop("archive", None)
         return state, meta
@@ -104,65 +111,80 @@ def compare(before_text, after_text, root=None):
               "after_revision": int(after_meta["revision"]),
               "collections": {}, "project": "identical", "extensions": "identical",
               "operations": {}, "roundtrip": None}
+    report["same_project"] = before_meta["project_id"] == after_meta["project_id"]
+    report["markdown_equal"] = (relay_v4.resolve_markdown(before_text, root)
+                                == relay_v4.resolve_markdown(after_text, root))
+    report["extension_history_equal"] = (p.digest(before_meta.get("extension_history", []))
+                                         == p.digest(after_meta.get("extension_history", [])))
+    report["equal"] = all(report[key] for key in ("same_project", "markdown_equal", "extension_history_equal"))
     for name in COLLECTIONS:
         left, right = before_records[name], after_records[name]
         missing = sorted(set(left) - set(right))
         extra = sorted(set(right) - set(left))
         changed = sorted(key for key in set(left) & set(right)
                          if p.digest(left[key]) != p.digest(right[key]))
+        cold_left = before_meta.get("cold_ids", {}).get(name, [])
+        cold_right = after_meta.get("cold_ids", {}).get(name, [])
+        moved = set(cold_right) - set(cold_left)
+        order = ([key for key in left if key not in moved] == [key for key in right if key not in moved]
+                 and [key for key in left if key in moved] == [key for key in right if key in moved])
         report["collections"][name] = {"before": len(left), "after": len(right),
                                        "missing": missing, "extra": extra,
                                        "changed": changed,
-                                       "order_preserved": sorted(left) == sorted(right)}
-        if missing or extra or changed:
+                                       "order_preserved": None if moved and order else order,
+                                       "order_reconstructible": not moved}
+        if missing or extra or changed or not order:
             report["equal"] = False
-    if before_state.get("project") != after_state.get("project"):
+    if p.digest(before_state["project"]) != p.digest(after_state["project"]):
         report["equal"] = False
         report["project"] = "changed"
     left_ext = _extension_view(before_state.get("extensions"))
     right_ext = _extension_view(after_state.get("extensions"))
-    if left_ext != right_ext:
+    if p.digest(left_ext) != p.digest(right_ext):
         report["equal"] = False
         report["extensions"] = {"changed_keys": sorted(
             key for key in set(left_ext) | set(right_ext)
-            if left_ext.get(key) != right_ext.get(key))}
+            if key not in left_ext or key not in right_ext or p.digest(left_ext[key]) != p.digest(right_ext[key]))}
     operations = _operation_report(before_state, after_state, before_meta, after_meta, root)
     report["operations"] = operations
-    if operations["missing"]:
+    if operations["missing"] or operations["unexpected"]:
         report["equal"] = False
-    report["roundtrip"] = _roundtrip(after_state, after_meta, root)
+    report["roundtrip"] = _roundtrip(after_state, after_meta, root, after_text)
     if not report["roundtrip"]["matches"]:
         report["equal"] = False
     return report["equal"], report
 
 
 def _operation_report(before_state, after_state, before_meta, after_meta, root):
-    def inline(state):
-        return {row["id"]: row["hash"] for row in state.get("operations", [])}
+    import cli_v2
 
-    left = inline(before_state)
-    right = inline(after_state)
-    archived = {}
-    if after_meta["schema"] in p.RECEIPT_SCHEMAS and root is not None:
-        import cli_v2
-        try:
-            for record in cli_v2._archive_chain(root, after_state, after_meta):
-                archived[record["id"]] = record["hash"]
-        except Exception:
-            archived = {}
-    missing = sorted(key for key, digest in left.items()
-                     if right.get(key, archived.get(key)) != digest)
-    return {"before_inline": len(left), "after_inline": len(right),
-            "after_archived": len(archived), "missing": missing,
-            "extra": sorted(set(right) - set(left) - set(archived))}
+    def records(state, meta):
+        # Validate the original stub, not a hot/cold union with a hot-only AC map.
+        archived = meta.get("receipt_records", [])
+        if state["extensions"].get("compaction", {}).get("head") and root is None:
+            raise ValueError("archived receipts require an explicit project root")
+        if meta["schema"] not in p.EXTERNAL_SCHEMAS and root is not None:
+            archived = cli_v2._archive_chain(root, state, meta)
+        return {row["id"]: row for row in state["operations"] + archived}, len(archived)
+
+    left, _ = records(before_state, before_meta)
+    right, archived = records(after_state, after_meta)
+    missing = sorted(k for k in left if right.get(k) != left[k])
+    extra = sorted(set(right) - set(left))
+    start, end = int(before_meta["revision"]), int(after_meta["revision"])
+    revisions = sorted(right[k]["revision"] for k in extra)
+    valid = end - start == len(extra) and all(r == start + i for i, r in enumerate(revisions, 1))
+    return {"before_inline": len(before_state["operations"]),
+            "after_inline": len(after_state["operations"]), "after_archived": archived,
+            "missing": missing, "extra": extra, "unexpected": not valid}
 
 
-def _roundtrip(after_state, after_meta, root):
+def _roundtrip(after_state, after_meta, root, after_text):
     if after_meta["schema"] != p.SCHEMA_V4 or root is None:
         return {"matches": True, "applicable": False}
     stub, plans, _texts = relay_v4.plan_full(after_state, fs.root_path(root),
                                              after_meta["project_id"])
-    body, meta = _document_parts(_read_current(root))
+    body, meta = _document_parts(after_text)
     document_stub, _matches = p.parse_body(body)
     keys = ("evidence", "corrections")
     matches = all(document_stub.get(key) == stub.get(key) for key in keys)
@@ -172,21 +194,17 @@ def _roundtrip(after_state, after_meta, root):
             "evidence_ref": stub.get("evidence"), "planned_objects": len(plans)}
 
 
-def _read_current(root):
-    return fs.read(fs.child(fs.root_path(root), ".relay", "CURRENT.md"))
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", required=True, help="pre-migration CURRENT.md path")
     parser.add_argument("--after", required=True, help="post-migration CURRENT.md path")
     parser.add_argument("--root", help="project root that owns the post-migration objects")
     args = parser.parse_args(argv)
-    before = fs.read(Path(args.before).expanduser().absolute())
-    after = fs.read(Path(args.after).expanduser().absolute())
     try:
+        before = fs.read(Path(args.before).expanduser().absolute())
+        after = fs.read(Path(args.after).expanduser().absolute())
         equal, report = compare(before, after, args.root)
-    except (p.Invalid, fs.Error, ValueError) as exc:
+    except (p.Invalid, fs.Error, ValueError, RelayError, OSError, KeyError, TypeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 2
     report["equal"] = bool(equal)

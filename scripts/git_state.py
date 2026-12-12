@@ -123,5 +123,21 @@ def capture(root):
         return {'kind': 'git', 'branch': os.fsdecode(branch.stdout.strip()) if not branch.returncode else 'detached',
                 'head': head.stdout.decode().strip() if not head.returncode else None,
                 'dirty': dirty, 'untracked': len(untracked), 'fingerprint': fingerprint.hexdigest()}
+    except subprocess.TimeoutExpired:
+        return error("Git inspection timed out")
     except (OSError, ValueError, subprocess.SubprocessError, storage.Error):
         return error('Git inspection unavailable')
+
+
+def runtime_ignored(root):
+    paths = [".relay/" + name for name in ("CURRENT.md", "objects/test", "history/test",
+                                         "receipts/test", "inbox/test", "CURRENT.md.lock")]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    try:
+        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(root),
+                                 "check-ignore", "--", *paths], env=env, timeout=15,
+                                capture_output=True)
+        return set(result.stdout.splitlines()) == {x.encode() for x in paths}
+    except (OSError, subprocess.SubprocessError):
+        return False

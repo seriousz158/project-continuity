@@ -537,7 +537,7 @@ def _plan_document(full, root, meta, schema, lines, body, updates, *, targets=No
     external = schema in relay_v4.EXTERNAL_SCHEMAS
     with_markdown = markdown if schema in p.MARKDOWN_SCHEMAS else None
 
-    def plan(state, records):
+    def plan(state, records, compact_first=False):
         if external:
             stub, plans, texts = relay_v4.plan_full(
                 state, root, meta["project_id"], targets, markdown=with_markdown,
@@ -545,7 +545,7 @@ def _plan_document(full, root, meta, schema, lines, body, updates, *, targets=No
                 archive=list(records) if schema in p.ARCHIVE_SCHEMAS else None)
         else:
             stub, plans, texts = state, [], []
-        planned = _plan_candidate(lines, body, stub, updates, meta["project_id"], force=force,
+        planned = _plan_candidate(lines, body, stub, updates, meta["project_id"], force=force or compact_first,
                                   automatic=automatic, markdown=with_markdown)
         return (stub, plans, texts) + planned[1:] + (planned[0],)
 
@@ -555,13 +555,34 @@ def _plan_document(full, root, meta, schema, lines, body, updates, *, targets=No
     before_archive = ungoverned
     moved = []
     _limit, trigger, _target = p.budget(schema)
-    if schema in p.ARCHIVE_SCHEMAS and automatic and ungoverned >= trigger:
-        hot, moved = p.plan_archive(full, int(updates["revision"]), AUTO_ARCHIVE_REASON,
-                                    targets)
-        if moved:
-            full = hot
-            stub, plans, texts, candidate, segments, compacted, ungoverned, final, document = \
-                plan(full, records + moved)
+    if schema in p.ARCHIVE_SCHEMAS and automatic and final >= trigger:
+        # Search the shortest safe prefix in stable record order. Keep receipt
+        # compaction even if the smaller candidate no longer hits the trigger.
+        low, high = 1, len(full["tasks"]) + len(full["blockers"])
+        best = None
+        best_size = final
+        while low <= high:
+            mid = (low + high) // 2
+            hot, batch = p.plan_archive(full, int(updates["revision"]), AUTO_ARCHIVE_REASON,
+                                        targets, prefix=mid)
+            if not batch:
+                low = mid + 1
+                continue
+            trial = plan(hot, records + batch, compact_first=compacted)
+            size = trial[-2]
+            if size <= _target or size < best_size:
+                best = hot, batch, trial
+                best_size = size
+            if size <= _target:
+                high = mid - 1
+            else:
+                low = mid + 1
+        if best:
+            full, moved, trial = best
+            stub, plans, texts, candidate, segments, compacted, ungoverned, final, document = trial
+    budget = obs.Budget()
+    for item in plans:
+        budget.consume(len(item["content"]))
     return (full, document, plans, texts, candidate, segments, compacted, ungoverned, final,
             moved, before_archive)
 
@@ -594,12 +615,17 @@ def _apply_progress_patch(state, patch, git, root, meta, revision, targets):
     incoming = p.keyed(patch.get("decisions", []), "decisions")
     p.require(not (set(ids) & set(incoming)),
               "a decision ID cannot be archived and upserted in the same patch")
-    if incoming and meta["schema"] in p.ARCHIVE_SCHEMAS:
-        new_ids = set(incoming) - {row["id"] for row in state["decisions"]}
-        if new_ids:
-            cold_ids = {row["record_id"] for row in relay_v4.collect_archive(
-                state, root, meta["project_id"]) if row["collection"] == "decisions"}
-            p.require(not (new_ids & cold_ids), "new decision reuses an archived decision ID")
+    if meta["schema"] in p.ARCHIVE_SCHEMAS and any(patch.get(k) for k in p.COLLECTIONS + ("corrections",)):
+        cold = {(r["collection"], r["record_id"])
+                for r in relay_v4.collect_archive(state, root, meta["project_id"])}
+        for name in p.COLLECTIONS + ("corrections",):
+            existing = p.keyed(state.get(name, []), name)
+            for key, incoming_row in p.keyed(patch.get(name, []), name).items():
+                if existing.get(key) == incoming_row:
+                    continue
+                if (name, key) in cold:
+                    raise p.Invalid("new decision reuses an archived decision ID" if name == "decisions"
+                                    else "record reuses an archived " + name + " ID")
     trimmed = {key: value for key, value in patch.items() if key != "archive_decisions"}
     trimmed, extension_keys = _extension_archive_keys(trimmed, meta["schema"])
     state = p.apply(state, trimmed, git, targets=targets)
@@ -730,26 +756,114 @@ def _reachable_object_names(root, meta, stub):
     return sorted(set(names))
 
 
-def _bundle_payload(root):
+def _internal_refs(root, meta, stub, selected=None):
+    """Only local protocol objects. Never dereference an arbitrary path for transfer."""
+    if not stub:
+        return {}
+    pid = meta["project_id"]
+    external = meta["schema"] in p.EXTERNAL_SCHEMAS
+    state = relay_v4.expand(stub, root, pid) if external else stub
+    out = {}
+    for row in state["evidence"]:
+        if selected is not None and row["id"] not in selected:
+            continue
+        raw = row["ref"]
+        kind = _reference_kind(raw)
+        if kind == "content_digest":
+            paths = list((root / ".relay/objects").glob(f"*/{raw[:2]}/{raw}.json"))
+            paths += list((root / ".relay/objects").glob(f"index/*/{raw[:2]}/{raw}.json"))
+        elif kind == "protocol_object_reference":
+            path = Path(raw)
+            if path.is_absolute():
+                paths = [path]
+            elif raw.startswith("objects/"):
+                paths = [root / ".relay" / path]
+            else:
+                paths = [root / path]
+        else:
+            continue
+        bound = [path for path in paths if _bound_object(root, path, pid)]
+        p.require(len(bound) == 1, "missing or ambiguous internal evidence reference")
+        name = bound[0].relative_to(root / ".relay").as_posix()
+        match = _OBJECT_NAME.fullmatch(name)
+        names = {name}
+        if name.startswith("objects/index/"):
+            entries = obs.read_index(root, pid, match["type"], match["sha"], obs.Budget())
+            budget = obs.Budget()
+            for entry in entries:
+                obs.read_object(root, pid, match["type"], entry, budget)
+            names.update(obs.index_paths(root, pid, match["type"], match["sha"], budget))
+        elif name.startswith("objects/manifest/"):
+            budget = obs.Budget()
+            node = obs.read_manifest_object(root, pid, match["sha"], budget)
+            parts = []
+            for part in node["chunks"]:
+                sha = part["sha256"]
+                obs.require_hex64(sha, RELAY_OBJECT_SCHEMA_INVALID, "invalid chunk")
+                data = obs._read_hashed(obs.chunk_path(root, sha), sha, budget,
+                                        RELAY_OBJECT_SCHEMA_INVALID, "chunk")
+                p.require(len(data) == part["bytes"], "invalid chunk size")
+                parts.append(data)
+                names.add(f"objects/chunk/{sha[:2]}/{sha}.bin")
+            data = b"".join(parts)
+            p.require(len(data) == node["object_bytes"] and obs.sha256_hex(data) == node["object_sha256"],
+                      "invalid referenced manifest")
+            obs._envelope(data, pid, node["record_type"], "reference")
+        out[row["id"]] = sorted(names)
+    return out
+
+
+def _check_closure(root, meta, stub):
+    if meta["schema"] in p.EXTERNAL_SCHEMAS:
+        result = relay_v4.object_integrity(root, meta["project_id"], stub, meta["schema"])
+        if not result["verified"]:
+            raise RelayError(result["reason"], "object validation failed")
+    _reachable_archive_names(root, stub, meta)
+
+
+def _bundle_payload(root, include=(), preview=False):
     old, _lines, _body, meta, stub, matches = read_envelope(root)
     p.require(stub is not None, "v1 is read-only; migrate before exporting a handoff bundle")
     p.require(matches, "derived view conflict; review direct edits before exporting")
+    _check_closure(root, meta, stub)
     names = _reachable_archive_names(root, stub, meta)
+    objects = set(_reachable_object_names(root, meta, stub))
+    refs = {key: paths for key, paths in _internal_refs(root, meta, stub).items()
+            if not set(paths) <= objects}
+    p.require(set(include) <= refs.keys(), "unknown additional evidence reference")
+    for key in include:
+        objects.update(refs[key])
+    omitted = sorted(key for key, paths in refs.items() if not set(paths) <= objects)
+    if preview:
+        return {"dry_run": True, "additional_refs": refs, "not_included": omitted,
+                "objects": len(objects), "receipts": len(names)}
+    p.require(len(objects) + len(names) + 2 <= BUNDLE_MAX_ENTRIES, "handoff bundle exceeds entry budget")
     files = {"CURRENT.md": old}
+    size = len(old.encode())
     directory = fs.child(root, ".relay", ARCHIVE_DIR, exists=True) if names else None
     for name in names:
-        files[f"receipts/{name}"] = fs.read(fs.child(directory, name, exists=True))
-    objects = _reachable_object_names(root, meta, stub)
+        data = fs.read_bytes(fs.child(directory, name, exists=True))
+        p.require(obs.sha256_hex(data) == name[:-6], "receipt changed during export")
+        size += len(data)
+        p.require(size <= BUNDLE_MAX_BYTES, "handoff bundle exceeds size budget")
+        files[f"receipts/{name}"] = data
+    objects = sorted(objects)
     for name in objects:
-        files[name] = fs.read_bytes(fs.child(root, ".relay", *name.split("/")),
-                                    max_bytes=obs.OBJECT_MAX_BYTES)
+        data = fs.read_bytes(fs.child(root, ".relay", *name.split("/")), max_bytes=obs.OBJECT_MAX_BYTES)
+        p.require(obs.sha256_hex(data) == Path(name).stem, "object changed during export")
+        size += len(data)
+        p.require(size <= BUNDLE_MAX_BYTES, "handoff bundle exceeds size budget")
+        files[name] = data
     manifest = {"format": "project-continuity/handoff/v1", "schema": meta["schema"],
                 "project_id": meta["project_id"],
                 "current_sha256": hashlib.sha256(old.encode("utf-8")).hexdigest(),
                 "receipts": names, "objects": objects}
+    if include:
+        manifest.update(format="project-continuity/handoff/v2", included_refs=sorted(set(include)))
     files["MANIFEST.json"] = json.dumps(manifest, ensure_ascii=False, sort_keys=True,
                                         separators=(",", ":")) + "\n"
     p.require(len(files) <= BUNDLE_MAX_ENTRIES, "handoff bundle exceeds entry budget")
+    p.require(size + len(files["MANIFEST.json"].encode()) <= BUNDLE_MAX_BYTES, "handoff bundle exceeds size budget")
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name in sorted(files):
@@ -766,7 +880,7 @@ def _bundle_payload(root):
                  for value in files.values()) <= BUNDLE_MAX_BYTES,
               "handoff bundle exceeds uncompressed size budget")
     p.require(len(payload) <= BUNDLE_MAX_BYTES, "handoff bundle exceeds size budget")
-    return payload, manifest, len(files)
+    return payload, manifest, len(files), omitted
 
 
 def _publish_bundle(path, payload):
@@ -799,9 +913,12 @@ def _publish_bundle(path, payload):
 
 
 def export_bundle(args, root):
-    payload, manifest, files = _bundle_payload(root)
+    if args.dry_run:
+        return _bundle_payload(root, args.include_ref, True)
+    p.require(args.output, "export requires --output")
+    payload, manifest, files, omitted = _bundle_payload(root, args.include_ref)
     destination = _publish_bundle(args.output, payload)
-    return {"exported": True, "bundle": destination.name,
+    return {"exported": True, "bundle": destination.name, "not_included": omitted,
             "sha256": hashlib.sha256(payload).hexdigest(),
             "schema": manifest["schema"], "receipts": len(manifest["receipts"]),
             "files": files}
@@ -843,6 +960,13 @@ def verify_bundle(args, root):
             manifest_raw = archive.read("MANIFEST.json").decode("utf-8")
             scan(manifest_raw, enforce_limit=False)
             manifest = p.loads(manifest_raw)
+            p.require(isinstance(manifest, dict), "invalid bundle manifest")
+            extended = manifest.get("format") == "project-continuity/handoff/v2"
+            include = manifest.pop("included_refs", None) if extended else []
+            p.require(isinstance(include, list) and all(isinstance(k, str) for k in include)
+                      and len(set(include)) == len(include) and bool(include) == extended, "invalid reference list")
+            if extended:
+                manifest["format"] = "project-continuity/handoff/v1"
             p.require(isinstance(manifest, dict) and set(manifest) in (
                       {"format", "schema", "project_id", "current_sha256", "receipts"},
                       {"format", "schema", "project_id", "current_sha256", "receipts",
@@ -892,7 +1016,16 @@ def verify_bundle(args, root):
             target = relay.joinpath(*name.split("/"))
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             target.write_bytes(payload)
-        doc, _, _, meta, state, matches = read(isolated)
+        doc, _, _, meta, state, matches = read_envelope(isolated)
+        p.require(state is not None, "missing structured state")
+        _check_closure(isolated, meta, state)
+        required = set(_reachable_object_names(isolated, meta, state))
+        if include:
+            refs = _internal_refs(isolated, meta, state, include)
+            p.require(set(include) == refs.keys(), "unbound attachment")
+            for paths in refs.values():
+                required.update(paths)
+        p.require(required == set(object_names), "bundle object closure mismatch")
         p.require(matches and meta["project_id"] == manifest["project_id"], "bundle state mismatch")
         p.require(meta["schema"] == manifest["schema"], "bundle schema mismatch")
         p.require(set(_reachable_archive_names(isolated, state, meta)) == set(receipt_names),
@@ -1736,120 +1869,17 @@ def capacity_view(args, root):
     return result
 
 
-def coverage_check(rows, coverage_view_data):
-    """L3 coverage as one named check: never a stand-in for L4 verification."""
-    uncovered = [row for row in rows if not row["covered"]]
-    withdrawn = sum(row["withdrawn_page"]["total"] for row in rows)
-    return {"checked": True, "state": "covered" if not uncovered else "uncovered",
-            "reason": None if not uncovered else "uncovered_acceptance",
-            "covered": len(rows) - len(uncovered), "uncovered": len(uncovered),
-            "withdrawn": withdrawn, "applicable": bool(rows)}
-
-
-def mapping_check(state):
-    migration = state["extensions"].get("mapping") or {}
-    pending = bool(isinstance(migration, dict) and migration.get("mapping_review_required"))
-    return {"checked": True, "state": "review_required" if pending else "not_required",
-            "reason": "mapping_review_required" if pending else None, "applicable": True}
-
-
-def baseline_check_of(baseline_block_value, rows):
-    """L4 as one named check, derived from the baseline block and coverage rows."""
-    check = baseline_block_value["check"]
-    contributors = [key for row in rows for key in row["contributors"]]
-    if check["verified"]:
-        state, reason = "verified", None
-    elif check["state"] == CHECK_UNCHECKED:
-        state, reason = "not_checked", "baseline_not_checked"
-    elif check["state"] == CHECK_PASS and not contributors:
-        state, reason = "not_applicable", "no_effective_pass"
-    else:
-        state, reason = check["state"], check["reason"]
-    return {"checked": check["checked"], "state": state, "reason": reason,
-            "applicable": bool(contributors), "verified": check["verified"],
-            "recorded_state": baseline_block_value["recorded"]["state"],
-            "observed_state": baseline_block_value["observed"]["state"],
-            "scope": check["scope"], "does_not_cover": check["does_not_cover"]}
-
-
 def integrity_check(root, meta, stub, enabled, state=None):
     """A full object read is only performed when it is explicitly requested."""
     if not enabled:
         return {"checked": False, "state": "not_checked", "reason": "integrity_not_checked",
                 "applicable": meta["schema"] in relay_v4.EXTERNAL_SCHEMAS,
                 "objects_checked": 0, "verified": False}
-    return relay_v4.object_integrity(root, meta["project_id"], stub, meta["schema"])
-
-
-MANDATORY_CHECKS = ("coverage", "baseline", "mapping")
-CHECK_ORDER = ("coverage", "baseline", "mapping", "integrity", "external")
-
-
-def _check_state(value):
-    return value.get("state") if isinstance(value, dict) else value
-
-
-def verification_record(checks, required=(), complete=True, reason=None):
-    """The explicit verification record every reader must be able to audit.
-
-    A mandatory check that did not pass blocks a verified conclusion.  Checks
-    that were not requested are reported as not_checked: they are never
-    silently treated as passing just because another check succeeded.
-    """
-    checks = dict(checks)
-    checks.setdefault("integrity", {"checked": False, "state": "not_checked",
-                                    "reason": "integrity_not_checked"})
-    checks.setdefault("external", {"checked": False, "state": "not_checked",
-                                   "reason": "external_checks_not_executed"})
-    # A check that does not apply to this schema blocks nothing: it is reported
-    # as not applicable instead of being folded into a pass or a failure.
-    failures = [(name, check) for name, check in checks.items()
-                if name in required and (check.get("applicable", True)
-                                         if isinstance(check, dict) else True)
-                and not check.get("verified")
-                and _check_state(check) != "not_required"]
-    not_checked = sorted(name for name, check in checks.items()
-                         if _check_state(check) == "not_checked")
-    if not complete:
-        return {"schema": "project-continuity/verification-record/v1", "verified": False,
-                "reason": "pagination_incomplete", "complete": False,
-                "checks": checks, "required": list(required), "not_checked": not_checked,
-                "scope": {"restricted_to": list(CHECK_ORDER),
-                          "external_checks_executed": bool(checks["external"].get("checked")),
-                          "integrity_check_executed": bool(checks["integrity"].get("checked")),
-                          "conclusion": "pagination is incomplete; no handoff conclusion"},
-                "basis": "read_only_local"}
-    if failures:
-        name, check = failures[0]
-        reason = _check_reason(name, check)
-        verified = False
-    else:
-        verified = True
-    return {"schema": "project-continuity/verification-record/v1", "verified": verified,
-            "reason": reason, "complete": True, "checks": checks, "required": list(required),
-            "not_checked": not_checked,
-            "scope": {"restricted_to": list(CHECK_ORDER),
-                      "external_checks_executed": bool(checks["external"].get("checked")),
-                      "integrity_check_executed": bool(checks["integrity"].get("checked")),
-                      "conclusion": _conclusion(verified, reason, not_checked)},
-            "basis": "read_only_local"}
-
-
-def _check_reason(name, check):
-    reason = check.get("reason") if isinstance(check, dict) else None
-    if reason:
-        return reason
-    if name == "coverage" and _check_state(check) == "uncovered":
-        return "uncovered_acceptance"
-    return name + "_" + str(_check_state(check))
-
-
-def _conclusion(verified, reason, not_checked):
-    if verified and not_checked:
-        return ("verified for the requested scope; not asserted: " + ", ".join(not_checked))
-    if verified:
-        return "verified for the requested scope"
-    return "not verified: " + str(reason)
+    result = relay_v4.object_integrity(root, meta["project_id"], stub, meta["schema"])
+    if _archive_info(root, stub, meta)["integrity"] == "invalid":
+        result.update(state="degraded", verified=False, applicable=True, checked=True,
+                      reason="receipt archive integrity check failed")
+    return result
 
 
 def markdown_view(args, root):
@@ -1896,6 +1926,15 @@ def markdown_view(args, root):
             "text": text}
 
 
+def _check_task(root, meta, state, task):
+    if task is not None and not any(t["id"] == task for t in state["tasks"]):
+        if meta["schema"] in p.ARCHIVE_SCHEMAS and any(
+                r["collection"] == "tasks" and r["record_id"] == task
+                for r in relay_v4.collect_archive(state, root, meta["project_id"])):
+            raise p.Invalid("task archived; use archive --id")
+        raise p.Invalid("task not found")
+
+
 def coverage_view(args, root):
     """Read-only evidence x acceptance-condition matrix.
 
@@ -1911,6 +1950,7 @@ def coverage_view(args, root):
     block = baseline_block(meta, observed)
     state = (relay_v4.expand(stub, root, meta["project_id"])
              if meta["schema"] in relay_v4.EXTERNAL_SCHEMAS else stub)
+    _check_task(root, meta, state, args.task)
     content_sha = hashlib.sha256(document.encode("utf-8")).hexdigest()
     result = relay_v4.coverage(state, meta["project_id"], getattr(args, "task", None),
                                getattr(args, "limit", None) or 20,
@@ -1966,6 +2006,7 @@ def handoff_view(args, root):
              if meta["schema"] in relay_v4.EXTERNAL_SCHEMAS else stub)
     current = hashlib.sha256(document.encode("utf-8")).hexdigest()
     args.task = getattr(args, "task", None)
+    _check_task(root, meta, state, args.task)
     try:
         result = relay_v4.handoff(
             state, meta, meta["project_id"], current,
@@ -2077,10 +2118,17 @@ def _snapshot_references(root, history, name):
     try:
         text = fs.read(fs.child(history, name, exists=True))
         _lines, body, meta = split(text, enforce_limit=False)
-        if meta["schema"] not in relay_v4.EXTERNAL_SCHEMAS:
+        if _SNAPSHOT_NAME.fullmatch(name):
+            p.require(obs.sha256_hex(text.encode()) == name.split("-", 1)[1][:-3], "snapshot hash mismatch")
+        if meta["schema"] not in p.SUPPORTED_SCHEMAS:
             return []
-        stub, _matches = parsed_body(body)
-        return _reachable_object_names(root, meta, stub)
+        stub, matches = parsed_body(body)
+        p.require(matches, "snapshot view conflict")
+        _check_closure(root, meta, stub)
+        names = set(_reachable_object_names(root, meta, stub))
+        for paths in _internal_refs(root, meta, stub).values():
+            names.update(paths)
+        return names
     except (fs.Error, p.Invalid, RelayError, OSError, UnicodeError, ValueError, KeyError) as exc:
         raise p.Invalid(f"retained history snapshot {name} cannot be resolved; nothing was "
                         "collected (raise --keep-history past it, or recover first)") from exc
@@ -2127,6 +2175,12 @@ def _plan_gc(root, keep_history):
     named.sort(reverse=True)
     retained, expired = named[:keep_history], named[keep_history:]
     reachable = set(_reachable_object_names(root, meta, stub))
+    p.require(_matches and stub is not None, "gc needs a valid structured document")
+    for path in reachable:
+        p.require(fs.child(relay, *path.split("/")).exists(), "1 reachable object file(s) are missing")
+    _check_closure(root, meta, stub)
+    for paths in _internal_refs(root, meta, stub).values():
+        reachable.update(paths)
     current_reachable = len(reachable)
     for _revision, name, _size in retained:
         reachable.update(_snapshot_references(root, history, name))
@@ -2157,9 +2211,14 @@ def _plan_gc(root, keep_history):
                    "collected until they are moved out of .relay/history")
         garbage = []
     receipts = len(_list_files(relay / ARCHIVE_DIR)[0])
+    targets = [("history/" + name, size) for _, name, size in expired] + garbage
+    identities = [(name, size, obs.sha256_hex(fs.read_bytes(fs.child(relay, *name.split("/")),
+                                                          max_bytes=obs.OBJECT_MAX_BYTES)))
+                  for name, size in targets]
+    plan_id = p.digest([meta["project_id"], _document, keep_history, retained, identities])
     return {
-        "meta": meta, "expired": expired, "garbage": garbage,
-        "report": {
+        "meta": meta, "expired": expired, "garbage": garbage, "targets": targets,
+        "report": {"plan_id": plan_id,
             "schema": meta["schema"], "revision": int(meta["revision"]),
             "keep_history": keep_history,
             "history": {"total": len(named), "retained": len(retained),
@@ -2192,8 +2251,13 @@ def gc(args, root):
     p.require(isinstance(keep, int) and 1 <= keep <= 100000, "--keep-history must be 1 to 100000")
     if not args.apply:
         plan = _plan_gc(root, keep)
+        p.require(args.offset >= 0 and 1 <= args.limit <= 200, "invalid gc page")
+        end = args.offset + args.limit
         return {**plan["report"], "dry_run": True,
-                "apply": "gc --apply --writer <lease holder> --expected-revision <revision>"}
+                "targets": plan["targets"][args.offset:end], "total": len(plan["targets"]),
+                "next_offset": end if end < len(plan["targets"]) else None,
+                "apply": f"gc --apply --keep-history {keep} --plan-id {plan['report']['plan_id']} "
+                         "--writer <lease holder> --expected-revision <revision>"}
     p.require(args.writer is not None and args.expected_revision is not None,
               "gc --apply requires --writer and --expected-revision of the live lease")
     p.identifier(args.writer, "writer")
@@ -2206,6 +2270,8 @@ def gc(args, root):
         p.require(int(meta["revision"]) == args.expected_revision, f"revision conflict; current_revision={meta['revision']}")
         p.require(meta["writer"] == args.writer and lease_active(meta),
                   f"missing, expired or conflicting lease; resume first; writer={meta['writer']}; lease_until={meta['lease_until']}")
+        p.require(not plan["report"]["objects"]["blocked"], "unresolved retained history")
+        p.require(args.plan_id == plan["report"]["plan_id"], "missing or changed gc plan; preview again")
         history = fs.child(root, ".relay", "history")
         for _revision, name, _size in plan["expired"]:
             fs.remove(fs.child(history, name, exists=True))
@@ -2264,6 +2330,7 @@ def initialize(args, root):
     doc = checked(metadata([], {"schema": schema, "project_id": project_id, "revision": "0",
                   "updated_at": iso(now()), "writer": "null", "lease_until": "null", "status": "active",
                   **git_fields(current_git)}) + body)
+    p.require(len(doc.encode()) <= p.budget(schema)[0], "initial document exceeds schema limit")
     relay.mkdir(mode=0o700, exist_ok=True)
     with fs.locked(fs.child(root, ".relay", "CURRENT.md.lock")):
         p.require(not current.exists(), "CURRENT.md already exists")
@@ -2272,8 +2339,11 @@ def initialize(args, root):
         ignore = fs.child(root, ".relay", ".gitignore")
         if not ignore.exists():
             fs.atomic(ignore, "# Local by default. For v4+ transfer use export/verify; review protocol.md before intentional Git sharing.\n*\n")
+        ignore_warning = []
+        if current_git["kind"] == "git" and not git_state.runtime_ignored(root):
+            ignore_warning.append("Review Git ignore rules: Relay runtime files may be shared")
         published = obs.publish(root, plans) if plans else {"warnings": []}
-        warnings = published["warnings"] + fs.atomic(current, doc)
+        warnings = ignore_warning + published["warnings"] + fs.atomic(current, doc)
     return {"revision": 0, "schema": schema, "warnings": warnings}
 
 
@@ -2451,11 +2521,21 @@ def status(args, root):
     result["baseline"] = block
     result["recorded_baseline"] = block["recorded"]
     result["observed_baseline"] = block["observed"]
+    result["cold_payload_check"] = "not_checked" if meta["schema"] in p.ARCHIVE_SCHEMAS else "not_applicable"
     if getattr(args, "verify_integrity", False):
         checks["integrity"] = integrity_check(root, meta, stub, True, state)
+        if meta["schema"] in p.ARCHIVE_SCHEMAS:
+            result["cold_payload_check"] = checks["integrity"]["state"]
+        if resolved and meta["schema"] in p.MARKDOWN_SCHEMAS:
+            records = relay_v4.collect_markdown(stub, root, meta["project_id"])
+            p.require(p.custom_region(body).replace("\r\n", "\n") == p.render_markdown_stub(records),
+                      "custom Markdown stub mismatch")
     result["checks"] = checks
-    result["verification_record"] = verification_record(checks, ("baseline", "integrity"),
-                                                        complete=bool(matches))
+    checks["mapping"] = relay_v4._mapping_check(state) if resolved else {
+        "state": "unknown", "verified": False, "checked": False}
+    checks["receipts"] = {"state": archive["integrity"], "verified": archive["integrity"] != "invalid"}
+    result["verification_record"] = relay_v4._verification_record(
+        checks, complete=bool(matches), required=("baseline", "integrity", "mapping", "receipts"))
     result["verification"] = ("verified" if result["verification_record"]["verified"]
                               else "unverified")
 
@@ -2488,11 +2568,11 @@ def status(args, root):
                 meta["schema"], _collection_occupancy(body, size), _decision_candidates(state)))
         if not result["compact_fits"]:
             result["warnings"].append("receipt compaction cannot fit the current business content under the document limit")
-        migration_info = state["extensions"].get("migration", {})
-        pending = isinstance(migration_info, dict) and migration_info.get("mapping_review_required", False)
+        pending = not checks["mapping"]["verified"]
         result["mapping_review_required"] = bool(pending)
         result["mapping_review_reason"] = "field_mapping_and_reader_cutover_pending" if pending else None
         if pending and matches:
+            result["write_ready"] = False
             result["verification"] = "UNVERIFIED"
     elif stub is None:
         result["migration_required"] = True
@@ -2520,7 +2600,7 @@ def status(args, root):
         return {"brief": True, **{key: result[key] for key in (
             "exists", "schema", "revision", "status", "writer", "lease_until", "lease_active",
             "drift", "git_check_status", "drift_check_status", "verification", "write_ready",
-            "document_valid", "objects_integrity", "archive_integrity", "mapping_review_required",
+            "document_valid", "objects_integrity", "archive_integrity", "cold_payload_check", "mapping_review_required",
             "migration_required", "mapping_review_reason", "capacity", "warnings", "progress_summary")}}
     if args.command == "validate":
         p.require(matches, "derived view conflict")
@@ -2584,6 +2664,8 @@ def _operation_identity(args, patch):
     # new input only when explicitly requested; compact has no v2 equivalent.
     if getattr(args, "no_auto_compact", False) or args.command == "compact":
         hash_input["no_auto_compact"] = bool(getattr(args, "no_auto_compact", False))
+    if getattr(args, "confirm_mapping", False):
+        hash_input["confirm_mapping"] = True
     if getattr(args, "to_v3", False):
         hash_input["to_v3"] = True
     if getattr(args, "to_v4", False):
@@ -2706,7 +2788,15 @@ def mutate(args, root, dry_run=False):
         if args.command == "migrate":
             p.require(not lease_active(meta), "active lease prevents migration")
             p.require(args.source_sha256 == hashlib.sha256(old.encode()).hexdigest(), "migration source hash changed or missing")
-            if migrate_to_v6:
+            if args.confirm_mapping:
+                info = full["extensions"].get("migration") if full else None
+                p.require(isinstance(info, dict) and info.get("mapping_review_required") is True,
+                          "no pending mapping review")
+                p.text(args.reason, "mapping review reason")
+                info.update(mapping_review_required=False,
+                            review={"reason": args.reason, "writer": args.writer,
+                                    "source_sha256": args.source_sha256})
+            elif migrate_to_v6:
                 p.require(meta["schema"] == p.SCHEMA_V5,
                           "v6 migration requires a v5 document; run --to-latest from older schemas")
                 full = relay_v4.expand(state, root, meta["project_id"])
@@ -2753,6 +2843,10 @@ def mutate(args, root, dry_run=False):
         elif args.command == "recover":
             p.require(not lease_active(meta), "active lease prevents recovery")
             p.text(args.reason, "recovery reason")
+            p.require(args.snapshot or meta["writer"] != "null" or not matches or stub_regenerated,
+                      "recovery requires expired lease, damaged view or snapshot")
+            if old_git != git:
+                p.require(args.allow_drift, "Git drift detected; review before --allow-drift")
             receipts = copy.deepcopy(state["operations"])
             current_extensions = copy.deepcopy(state["extensions"])
             if args.snapshot:
@@ -2781,7 +2875,9 @@ def mutate(args, root, dry_run=False):
                 p.require(snap_matches, "snapshot view conflict")
                 # Preserve current user extensions/metadata text, replace only managed progress.
                 full["operations"] = receipts
-                full["extensions"].update(current_extensions)
+                for key, value in current_extensions.items():
+                    if key not in ("blocker_scope", "ac_map", "external_markdown"):
+                        full["extensions"][key] = value
             full["extensions"].setdefault("recovery_log", []).append({"reason": args.reason, "from_revision": int(meta["revision"]), "snapshot": args.snapshot})
         revision = int(meta["revision"]) + 1
         full["operations"].append({"id": args.operation_id, "hash": operation_hash, "revision": revision})
@@ -2830,6 +2926,8 @@ def mutate(args, root, dry_run=False):
                 "mapping_review_required": False}
         if migrate_to_v4:
             full.setdefault("corrections", [])
+            if "migration" in full["extensions"]:
+                full["extensions"]["migration_v1"] = full["extensions"]["migration"]
             full["extensions"]["migration"] = {
                 "source_schema": meta["schema"],
                 "source_sha256": hashlib.sha256(old.encode("utf-8")).hexdigest(),
@@ -2890,7 +2988,8 @@ def mutate(args, root, dry_run=False):
         # the candidate CURRENT.md, checked under the single-writer lock.  A
         # refusal here leaves the committed CURRENT.md untouched and publishes
         # no object at all.
-        storage = obs.check_write_budget(root, planned_object_bytes + before_bytes + final_bytes)
+        receipt_bytes = sum(len(payload.encode()) for _, payload in segments)
+        storage = obs.check_write_budget(root, planned_object_bytes + before_bytes + final_bytes + receipt_bytes)
         # New objects are published (immutable, fsynced, directory-fsynced)
         # before the history snapshot and the atomic CURRENT replacement.
         # Re-verify root-bound correction targets immediately before the commit
@@ -2912,6 +3011,8 @@ def mutate(args, root, dry_run=False):
         # Do not disclose a user's absolute path or reject a successful commit
         # merely because their directory name resembles sensitive content.
         result["history"] = Path(result["history"]).name
+        if args.command == "migrate":
+            result["committed_source"] = obs.sha256_hex(new.encode())
         result["warnings"] = published["warnings"] + archive_warnings + result.get("warnings", [])
         if stub_regenerated:
             result["warnings"].append(
@@ -2999,6 +3100,9 @@ def parser():
             cmd.add_argument("--apply", action="store_true", help="commit the compaction; otherwise preview only")
         if command == "migrate":
             cmd.add_argument("--apply", action="store_true")
+            cmd.add_argument("--confirm-mapping", action="store_true",
+                             help="record explicit human review of mapping and reader cutover")
+            cmd.add_argument("--reason")
             cmd.add_argument("--to-v3", action="store_true", help="upgrade a v2 document to the receipt-aware v3 format")
             cmd.add_argument("--to-v4", action="store_true", help="explicitly externalize evidence into the v4 object store")
             cmd.add_argument("--to-v5", action="store_true",
@@ -3055,13 +3159,18 @@ def parser():
             cmd.add_argument("--reason", required=True)
             cmd.add_argument("--snapshot")
         if command == "export":
-            cmd.add_argument("--output", required=True, help="new .zip destination; existing files are refused")
+            cmd.add_argument("--output", help="new .zip destination; existing files are refused")
+            cmd.add_argument("--dry-run", action="store_true")
+            cmd.add_argument("--include-ref", action="append", default=[], metavar="EVIDENCE_ID")
         if command == "verify":
             cmd.add_argument("--bundle", required=True, help="handoff .zip to validate")
         if command == "markdown":
             cmd.add_argument("--section", default=None,
                              help="print one external Markdown section by its stable id")
         if command == "gc":
+            cmd.add_argument("--plan-id")
+            cmd.add_argument("--offset", type=int, default=0)
+            cmd.add_argument("--limit", type=int, default=50)
             cmd.add_argument("--apply", action="store_true",
                              help="delete what the preview names; otherwise preview only")
             cmd.add_argument("--keep-history", type=int, default=GC_KEEP_HISTORY,
@@ -3125,27 +3234,28 @@ def migrate_latest(args, root):
         return {"dry_run": True, "steps": chain, "first_step": first,
                 "source_sha256": hashlib.sha256(old.encode("utf-8")).hexdigest(),
                 "revision": int(meta["revision"]),
-                "note": "only the first step is previewed exactly; each later step is "
-                        "verified again when it runs"}
+                "note": "first step size is estimated without full transaction arguments; "
+                        "each step checks its approved source"}
     p.require(args.operation_id is not None, "operation id required")
     steps = []
-    while True:
-        old, _lines, _body, meta, _state, _ = read_envelope(root)
-        if meta["schema"] not in NEXT_MIGRATION:
-            break
-        step = NEXT_MIGRATION[meta["schema"]]
+    expected = args.source_sha256
+    revision = args.expected_revision
+    for stage in chain:
+        step = NEXT_MIGRATION[stage["from_schema"]]
         overrides = {"operation_id": args.operation_id + "." + (step or "to_v2")}
-        if steps:
-            overrides["source_sha256"] = hashlib.sha256(old.encode("utf-8")).hexdigest()
-            overrides["expected_revision"] = int(meta["revision"])
+        overrides.update(source_sha256=expected, expected_revision=revision)
         result = mutate(_step_args(args, step, **overrides), root)
-        steps.append({"from_schema": meta["schema"], "to_schema": result.get("schema"),
+        steps.append({"from_schema": stage["from_schema"], "to_schema": result.get("schema"),
                       "revision": result.get("revision"), "replayed": result.get("replayed"),
                       "archive": result.get("archive"),
                       "capacity": result.get("capacity")})
-        if result.get("replayed"):
-            break
-    final = read_envelope(root)[3]
+        p.require(not result.get("replayed"), "migration already applied; preview again")
+        expected = result["committed_source"]
+        revision = result["revision"]
+    with fs.locked(fs.child(root, ".relay", "CURRENT.md.lock")):
+        observed, _, _, final, _, _ = read_envelope(root)
+        p.require(int(final["revision"]) == revision and obs.sha256_hex(observed.encode()) == expected,
+                  "migration source hash or revision changed; preview again")
     return {"migrated": bool(steps), "steps": steps, "schema": final["schema"],
             "revision": int(final["revision"])}
 
@@ -3171,6 +3281,18 @@ def dispatch(args, root):
         result = archive_view(args, root)
     elif args.command == "gc":
         result = gc(args, root)
+    elif args.command == "migrate" and args.confirm_mapping:
+        p.require(not args.to_latest and not any(getattr(args, flag) for flag in MIGRATION_STEP_FLAGS),
+                  "mapping review cannot change schema")
+        if args.apply:
+            p.require(args.writer and args.operation_id, "writer and operation id required")
+            return mutate(args, root)
+        old, _, _, meta, state, _ = read_envelope(root)
+        info = state["extensions"].get("migration") if state else None
+        p.require(isinstance(info, dict) and info.get("mapping_review_required") is True,
+                  "no pending mapping review")
+        return {"dry_run": True, "source_sha256": hashlib.sha256(old.encode()).hexdigest(),
+                "revision": int(meta["revision"]), "mapping": info}
     elif args.command == "migrate" and getattr(args, "to_latest", False):
         result = migrate_latest(args, root)
     elif args.command in ("compact", "migrate", "prune") and not args.apply and all(

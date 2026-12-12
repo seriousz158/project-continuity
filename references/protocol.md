@@ -156,12 +156,12 @@ before comparing.  Appending reads only index nodes; `--verify-integrity`
 re-hashes every archived object.
 
 A v6 write whose candidate stays at or above the trigger after receipt
-compaction archives a closed set, oldest first, until it is below the target:
+and display compaction selects a safe prefix in stable record order, aiming for 70%:
 
   * done or cancelled tasks that are not `current_task`, that no hot task
     depends on and that no open blocker names in its scope;
-  * resolved blockers (also those of live tasks) and every blocker of an
-    archived task, together with their `blocker_scope` entries;
+  * resolved blockers without explicit scopes; open and explicitly scoped
+    blockers and their owners stay hot so their scope cannot be lost;
   * the evidence of archived tasks, decisions whose `task_ids` are all
     archived, and corrections bound only to archived records.
 
@@ -188,6 +188,11 @@ compacts receipts only in batches of at least 16, when the hard limit forces
 it, or on `compact --apply`, so a document hovering above the trigger no longer
 writes one tiny segment per commit.
 
+Task, evidence, blocker, decision and correction IDs must be unique across
+hot and cold storage within their own type. Ordinary updates cannot narrow an
+open scope, replace review history or edit receipts. Project outcome keys are
+merged individually. Resolve blockers explicitly before declaring completion.
+
 ## Evidence assurance
 
 `coverage` and `handoff` grade each evidence reference, and each coverage row
@@ -199,7 +204,13 @@ and the verification record carry the lowest grade among their contributors:
     existence is checked, never content;
   * `ref_bound`: the reference names a content-addressed object or manifest
     that resolved and verified;
-  * `externally_checked`: the caller passed `--acknowledge-external`.
+  * External acknowledgement is a separate caller declaration, not a local
+    grade upgrade. It never means the CLI ran an external check.
+
+An empty acceptance set, an incomplete page or conflicting effective results
+cannot produce a verified business handoff. `evaluation_complete` distinguishes
+the calculation from `response_complete` (all details returned). Status is
+structural, not business acceptance. Use deep checks for transfer.
 
 The `references` check is mandatory.  `verified=true` therefore needs the
 coverage, baseline and mapping checks and an assurance of `ref_resolved` or
@@ -326,7 +337,7 @@ the SHA-256 of its exact bytes. Only segments reachable from the current chain
 head are committed history; orphan files after a failed pre-commit are not
 imported or deleted automatically. `status` reports a degraded read-only state
 for a missing or damaged chain; `validate` and all mutations fail closed until
-the archive is repaired or an explicit history recovery is performed.
+the receipt archive is repaired from a trusted source.
 
 `compact` is read-only by default. `compact --apply` requires the same writer,
 revision, lease, and operation-ID checks as other mutations. `migrate --to-v3`
@@ -335,7 +346,10 @@ explicitly upgrades a v2 document without changing project data. A single
 the hard 64 KiB limit.
 
 `export --output HANDOFF.zip` is an explicit, no-overwrite operation that
-packages `CURRENT.md`, a manifest, and only chain-reachable receipt segments.
+packages `CURRENT.md`, a manifest, reachable objects and receipt segments.
+Optional additional internal references require explicit selection. Verification
+reconstructs the required set from the entrypoint and compares it with both
+the manifest and actual members, including cold records.
 It never includes `history/`, `inbox/`, locks, or backups. `verify --bundle`
 validates entry paths, checksums, schema, and the receipt chain in a temporary
 directory without modifying the target project.
@@ -344,7 +358,7 @@ directory without modifying the target project.
 
 History snapshots and object files are never deleted implicitly.  `gc` reports
 what an explicit collection would free and writes nothing.  `gc --apply` needs
-`--writer` holding the live lease and `--expected-revision`, runs under the
+`--plan-id`, `--writer` holding the live lease and `--expected-revision`, runs under the
 relay lock, re-plans there, and never changes `CURRENT.md`:
 
   * it keeps the newest `--keep-history` snapshots named `r<rev>-<sha>.md`
@@ -369,8 +383,8 @@ only for the identical operation. Local OS locks prevent cooperating processes
 on one machine from racing, but are not distributed locks across shared disks
 or hosts.
 
-After a crash, inspect `status` and `validate`. `recover` requires an expired
-lease and an audit reason. If selecting a snapshot, use only a filename already
+After a crash, inspect `status` and `validate`. Recovery requires a reason,
+no live lease and either an expired lease, a view repair or an explicit snapshot. If selecting a snapshot, use only a filename already
 reported from `.relay/history/`. Recovery is explicit repair, not a way to take
 over a current writer. A same-schema external snapshot can repair missing or
 corrupt objects reachable only from CURRENT: it is resolved and deep-checked

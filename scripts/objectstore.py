@@ -288,7 +288,6 @@ def publish(root: Path, plans: list) -> dict:
 def _read_hashed(path: Path, expected: str, budget: Budget, code: str, what: str) -> bytes:
     if not os.path.lexists(path):
         raise RelayError(code, what + " is missing")
-    budget.consume(0)
     try:
         data = fs.read_bytes(path, max_bytes=OBJECT_MAX_BYTES)
     except fs.Error as exc:

@@ -37,7 +37,7 @@ class _FakeStdin:
 
 def big_patch():
     """Enough cold history to cross the v6 trigger, with closure edge cases."""
-    long = "x" * 1500
+    long = "x" * 1700  # exceed trigger even after compact rendering
     stamp = "2026-10-11T00:00:00Z"
     tasks = [{"id": f"done{i}", "title": f"finished {i}", "status": "done",
               "acceptance": [f"cond {i}"]} for i in range(6)]
@@ -144,7 +144,10 @@ class V6ArchiveTests(V6Case):
         self.assertEqual(kinds["tasks"], {f"done{i}" for i in range(1, 6)})
         self.assertEqual(kinds["evidence"], {f"e{i}" for i in range(1, 6)})
         self.assertEqual(kinds["decisions"], {f"d{i}" for i in range(1, 6)})
-        self.assertEqual(kinds["blockers"], {f"b{i}" for i in range(12)})
+        self.assertTrue(kinds["blockers"] < {f"b{i}" for i in range(12)})
+        hot = cli.read(self.root)[4]["blockers"]
+        self.assertEqual(kinds["blockers"] | {b["id"] for b in hot if b["status"] == "resolved"},
+                         {f"b{i}" for i in range(12)})
 
     def test_archive_is_lossless_and_deep_checked(self):
         original = next(task for task in big_patch()["tasks"] if task["id"] == "done3")
@@ -291,6 +294,281 @@ class V6MigrationTests(V6Case):
                            "--source-sha256", preview["source_sha256"], "--allow-drift")
         self.assertEqual(result["schema"], p.SCHEMA_V6)
         self.assertIn("Keep existing text.", self.call("markdown")["text"])
+
+
+class SafetyTests(V6Case):
+    def setUp(self):
+        super().setUp()
+        (self.root / "proof").write_text("ok", encoding="utf-8")
+        self.call("init")
+        self.rev = 0
+
+    def save(self, patch, expect=0):
+        result = self.call("save", "--acquire", "--writer", "a",
+                           "--expected-revision", str(self.rev), patch=patch, expect=expect)
+        if expect == 0:
+            self.rev = result["revision"]
+        return result
+
+    def seed_blocker(self):
+        self.save({"tasks": [{"id": "x", "title": "old", "status": "cancelled", "reason": "retired"},
+                             {"id": "t", "title": "work", "acceptance": ["A"], "status": "doing"}],
+                   "project": {"current_task": "t"},
+                   "evidence": [{"id": "e", "task_id": "t", "acceptance": ["A"], "ref": "proof",
+                                 "at": "2026-10-11T00:00:00Z", "result": "pass", "check": "unit"}],
+                   "blockers": [{"id": "b", "task_id": "x", "status": "open", "description": "wait"}],
+                   "extensions": {"blocker_scope": {"schema": p.BLOCKER_SCOPE_SCHEMA,
+                                                     "entries": [{"blocker_id": "b", "scope": ["project"]}]}}})
+
+    def test_project_blocker_survives_growth(self):
+        self.seed_blocker()
+        done = {"tasks": [{"id": "t", "status": "done"}]}
+        self.save(done, 2)
+        for start in range(0, 50, 5):
+            result = self.save({"tasks": [
+                {"id": f"test-{j:03}", "title": f"Check parser behavior for fixture {j:03} on the packaged build",
+                 "status": "todo", "acceptance": ["The expected result matches the parser output",
+                                                  "The corresponding regression test passes"]}
+                for j in range(start, start + 5)]})
+        self.assertGreaterEqual(result["archive"]["before_bytes"], p.V4_COMPACTION_TRIGGER_BYTES)
+        self.assertEqual(len(self.call("handoff")["blockers"]), 1)
+        self.save(done, 2)
+
+    def test_scope_filter_and_prune(self):
+        self.seed_blocker()
+        self.assertEqual(self.call("handoff", "--task", "t")["blockers"][0]["id"], "b")
+        self.leased(1)
+        self.call("prune", "--writer", "a", "--expected-revision", "2", "--operation-id", "p1",
+                  patch={"prune": {"task_ids": ["x"], "blocker_ids": ["b"], "decision_ids": [],
+                                   "evidence_ids": [], "reason": "test", "target_revision": 2},
+                         "project": {"next_step": "continue"}}, expect=2)
+
+    def test_scope_cannot_shrink_or_complete(self):
+        self.seed_blocker()
+        self.save({"extensions": {"blocker_scope": {"schema": p.BLOCKER_SCOPE_SCHEMA, "entries": []}}}, 2)
+        self.save({"tasks": [{"id": "t", "status": "cancelled", "reason": "stop"}],
+                   "project": {"status": "complete"}}, 2)
+
+    def test_recovery_preserves_snapshot_scope(self):
+        self.seed_blocker()
+        self.save({"blockers": [{"id": "b", "status": "resolved", "resolution": "ok"}]})
+        self.save({"extensions": {"blocker_scope": {"schema": p.BLOCKER_SCOPE_SCHEMA, "entries": []}}})
+        snap = next((self.root / ".relay/history").glob("r1-*.md"))
+        self.call("recover", "--writer", "a", "--expected-revision", "3", "--operation-id", "recover",
+                  "--reason", "restore", "--snapshot", snap.name)
+        self.assertEqual(len(self.call("handoff", "--task", "t")["blockers"]), 1)
+
+    def test_outcome_and_metadata(self):
+        self.save({"project": {"outcomes": {"merge": "yes"}}})
+        self.save({"project": {"outcomes": {"release": "pending"}}})
+        self.assertEqual(self.call("status")["project"]["outcomes"]["merge"], "yes")
+        for key, value in (("migration", {}), ("migration", "bad"), ("recovery_log", []),
+                           ("migration_v5", {}), ("external_markdown", {})):
+            self.save({"extensions": {key: value}}, 2)
+
+    def test_cold_identity(self):
+        self.save(big_patch())
+        self.save({"tasks": [{"id": "done1", "title": "new"}]}, 2)
+        self.save({"evidence": [dict(big_patch()["evidence"][1], task_id="live", acceptance=["live ok"])]}, 2)
+
+    def test_mapping_confirmation(self):
+        self.save({"extensions": {"migration": {"mapping_review_required": True}}})
+        self.assertFalse(self.call("status")["verification_record"]["verified"])
+        opts = ("migrate", "--confirm-mapping", "--reason", "checked mapping and readers")
+        source = self.call(*opts)["source_sha256"]
+        self.call(*opts, "--source-sha256", source, "--apply", "--writer", "a",
+                  "--operation-id", "confirmed", "--expected-revision", "1")
+        self.assertFalse(self.call("status")["mapping_review_required"])
+
+    def test_empty_and_unknown(self):
+        for view in ("coverage", "handoff"):
+            self.assertFalse(self.call(view)["verification_record"]["verified"])
+            self.call(view, "--task", "ghost", expect=2)
+
+    def test_tail_and_conflict(self):
+        self.seed_blocker()
+        self.assertFalse(self.call("handoff", "--tasks-offset", "2")["complete"])
+        self.save({"evidence": [{"id": "fail", "task_id": "t", "result": "fail", "check": "unit",
+                                 "acceptance": ["A"], "ref": "proof", "at": "2026-10-12T00:00:00Z"}]})
+        row = self.call("coverage", "--task", "t")["rows"][0]
+        self.assertEqual(row["conflicts"], ["fail"])
+        self.assertFalse(row["verified"])
+
+    def test_acknowledgement_is_not_execution(self):
+        self.seed_blocker()
+        report = self.call("coverage", "--acknowledge-external")["verification_record"]
+        self.assertFalse(report["scope"]["external_checks_executed"])
+
+    def test_no_bare_recovery(self):
+        (self.root / "proof").write_text("changed", encoding="utf-8")
+        self.call("recover", "--writer", "a", "--expected-revision", "0", "--reason", "try",
+                  "--operation-id", "recover", expect=2)
+
+    def test_budget_count(self):
+        budget = cli.obs.Budget()
+        cli.relay_v4.expand(cli.read_envelope(self.root)[4], self.root,
+                            cli.read_envelope(self.root)[3]["project_id"], budget)
+        self.assertEqual(budget.files, 2)
+
+    def test_bundle_closure(self):
+        import zipfile
+        self.save({"extensions": {"probe": "cold"}})
+        self.save({"extensions": {"probe": None}})
+        path = self.root / "good.zip"
+        self.call("export", "--output", str(path))
+        with zipfile.ZipFile(path) as z:
+            original = {n: z.read(n) for n in z.namelist()}
+        cold = next(n for n in original if n.startswith("objects/archive/"))
+        for change in ("missing", "changed", "extra"):
+            with self.subTest(change=change):
+                files = dict(original)
+                manifest = json.loads(files["MANIFEST.json"])
+                if change == "missing":
+                    files.pop(cold)
+                    manifest["objects"].remove(cold)
+                elif change == "changed":
+                    files[cold] = files[cold].replace(b"cold", b"warm")
+                else:
+                    name = "objects/archive/aa/" + "a" * 64 + ".json"
+                    files[name] = files[cold]
+                    manifest["objects"].append(name)
+                files["MANIFEST.json"] = json.dumps(manifest).encode()
+                bad = self.root / (change + ".zip")
+                with zipfile.ZipFile(bad, "x") as z:
+                    for name, data in files.items():
+                        z.writestr(name, data)
+                self.call("verify", "--bundle", str(bad), expect=2)
+
+    def test_gc_plan_changed(self):
+        self.leased()
+        plan = self.call("gc", "--keep-history", "1")
+        path = self.root / ".relay/objects/evidence/ab" / ("ab" + "0"*62 + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}")
+        self.call("gc", "--apply", "--keep-history", "1", "--writer", "a", "--expected-revision", "1",
+                  "--plan-id", plan["plan_id"], expect=2)
+        self.assertTrue(path.exists())
+
+    def test_migration_interleaving(self):
+        self.root = self.root / "other"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.call("init", "--schema", "v2")
+        source = self.call("migrate", "--to-latest")["source_sha256"]
+        original = cli.mutate
+
+        def inject(args, root):
+            result = original(args, root)
+            if args.to_v4:
+                path = root / ".relay/CURRENT.md"
+                path.write_bytes(path.read_bytes().replace(b"updated_at: ", b"updated_at:  "))
+            return result
+        with mock.patch.object(cli, "mutate", inject):
+            self.call("migrate", "--to-latest", "--apply", "--writer", "a", "--expected-revision", "0",
+                      "--operation-id", "migration", "--source-sha256", source, expect=2)
+
+    def test_initial_limit(self):
+        self.root = self.root / "oversized"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.call("init", "--name", "🧩"*4096, expect=2)
+        self.assertFalse((self.root / ".relay/CURRENT.md").exists())
+
+    def test_compare_user_text(self):
+        import migrate_compare
+        self.save({"markdown": [{"title": "Note", "content": "## Note\nbefore\n"}]})
+        path = self.root / ".relay/CURRENT.md"
+        before = path.read_text(encoding="utf-8")
+        self.save({"markdown": [{"title": "Note", "content": "## Note\ntext\n"}]})
+        self.assertFalse(migrate_compare.compare(before, path.read_text(encoding="utf-8"), self.root)[0])
+
+    def test_governance_stops_after_target(self):
+        self.save(big_patch())
+        records = self.call("archive", "--limit", "100")["items"]
+        self.assertTrue(0 < sum(row["collection"] == "blockers" for row in records) < 12)
+
+    def test_budget_before_publish(self):
+        budget = cli.obs.Budget
+        with mock.patch.object(cli.obs, "Budget", lambda: budget(max_bytes=2000)):
+            self.save({"tasks": [{"id": "t", "title": "work"}],
+                       "evidence": [{"id": "e", "task_id": "t", "acceptance": [], "ref": "proof",
+                                     "at": "2026-10-11T00:00:00Z", "result": "pass", "check": "x"*2700}]}, 2)
+        self.assertEqual(self.call("status")["revision"], 0)
+
+    def test_extra_evidence_is_opt_in(self):
+        self.seed_blocker()
+        obj = next((self.root / ".relay/objects/evidence").rglob("*.json"))
+        ref = obj.relative_to(self.root / ".relay").as_posix()
+        self.save({"evidence": [{"id": "ref", "task_id": "t", "acceptance": ["A"], "ref": ref,
+                                 "at": "2026-10-11T00:00:00Z", "result": "pass", "check": "link"}]})
+        # Rebuild the index without the referenced payload to simulate externalized history.
+        _, lines, body, meta, stub, _ = cli.read_envelope(self.root)
+        state = cli.relay_v4.expand(stub, self.root, meta["project_id"])
+        state["evidence"] = state["evidence"][1:]
+        stub, plans, _ = cli.relay_v4.plan_full(state, self.root, meta["project_id"], markdown=[], archive=[])
+        cli.obs.publish(self.root, plans)
+        (self.root / ".relay/CURRENT.md").write_bytes((cli.metadata(lines, {}) + p.render_body(stub, body)).encode())
+        self.assertIn("ref", self.call("export", "--dry-run")["additional_refs"])
+        path = self.root / "extra.zip"
+        self.call("export", "--include-ref", "ref", "--output", str(path))
+        self.assertTrue(self.call("verify", "--bundle", str(path))["valid"])
+
+    def test_competing_writer_stops_chain(self):
+        self.root = self.root / "race"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.call("init", "--schema", "v2")
+        source = self.call("migrate", "--to-latest")["source_sha256"]
+        original = cli.mutate
+
+        def compete(args, root):
+            result = original(args, root)
+            if args.to_v4:
+                subprocess.run([sys.executable, str(Path(cli.__file__).with_name("write_current.py")),
+                                "save", "--acquire", "--writer", "other", "--root", str(root),
+                                "--expected-revision", str(result["revision"]), "--input", "-"],
+                               input=b'{"project":{"next_step":"competing"}}', capture_output=True, check=True)
+            return result
+
+        with mock.patch.object(cli, "mutate", compete):
+            self.call("migrate", "--to-latest", "--apply", "--writer", "a", "--expected-revision", "0",
+                      "--operation-id", "m", "--source-sha256", source, expect=2)
+        status = self.call("status")
+        self.assertEqual(status["schema"], p.SCHEMA_V4)
+        self.assertEqual(status["project"]["next_step"], "competing")
+
+    def test_compare_identity_order_and_types(self):
+        import migrate_compare
+        self.root = self.root / "compare"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.call("init", "--schema", "v2")
+        self.save({"tasks": [{"id": "a", "title": "A"}, {"id": "b", "title": "B"}],
+                   "extensions": {"flag": True}})
+        for change in ("project", "order", "type"):
+            with self.subTest(change=change):
+                before, lines, body, _, state, _ = cli.read_envelope(self.root)
+                if change == "order":
+                    state["tasks"].reverse()
+                if change == "type":
+                    state["extensions"]["flag"] = 1
+                meta = {"project_id": "different"} if change == "project" else {}
+                after = cli.metadata(lines, meta) + p.render_body(state, body)
+                self.assertFalse(migrate_compare.compare(before, after, self.root)[0])
+
+    def test_ineffective_ignore_warning(self):
+        self.root = self.root / "ignore"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        ignore = self.root / ".relay/.gitignore"
+        ignore.parent.mkdir()
+        ignore.write_bytes(b"# local policy\n")
+        self.assertTrue(self.call("init")["warnings"])
+        self.assertEqual(ignore.read_bytes(), b"# local policy\n")
+
+    def test_git_timeout(self):
+        with mock.patch.object(cli.git_state.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 15)):
+            self.assertEqual(cli.capture_baseline(self.root)["state"], "timeout")
 
 
 if __name__ == "__main__":
